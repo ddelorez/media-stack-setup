@@ -4,7 +4,7 @@
 
 ## Omen: 5G USB-C NIC
 
-The media host is expected to use a 5 Gbps USB-C Ethernet adapter as its LAN path to the rest of the network. Detection, driver, and netplan (including making it the default route) are in [`ubuntu-install.md` §5](ubuntu-install.md#5-5g-usb-c-nic).
+The media host uses a **UniFi 5G Ethernet Adapter** (`UACC-Adapter-RJ45-USBC-5GE`, Realtek **RTL8157**). Detection, kernel/`r8152` vs `cdc_ncm`, USB 10 Gbps port, autosuspend, and netplan-by-MAC are in [`ubuntu-install.md` §5](ubuntu-install.md#5-unifi-usb-c-5gbe-adapter-uacc-adapter-rj45-usbc-5ge).
 
 - Identify the interface after boot: `ip -br link`, `lsusb`, `ethtool -i <iface>`, and `lshw -class network -short`.
 - Prefer a USB 3.x / USB4 port that is wired to a high-speed controller; a USB 2.0 fallback will cap well below 1G.

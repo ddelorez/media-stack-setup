@@ -216,7 +216,9 @@ preflight_nics() {
   python3 - <<'PY' || true
 import os, pathlib, subprocess
 
-def warn(msg, section):
+SECTION = "5G USB-C NIC (UniFi UACC-Adapter-RJ45-USBC-5GE)"
+
+def warn(msg, section=SECTION):
     print(f"WARN|{msg}|{section}", flush=True)
 
 def ok(msg):
@@ -224,6 +226,24 @@ def ok(msg):
 
 def info(msg):
     print(f"INFO|{msg}", flush=True)
+
+def run(cmd):
+    try:
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
+    except Exception as e:
+        return str(e)
+
+lsusb = run(["lsusb"])
+if "0bda:8157" in lsusb.lower():
+    ok("lsusb: Realtek RTL8157 UniFi 5G adapter ID 0bda:8157")
+else:
+    warn(
+        "lsusb did not show 0bda:8157 (UniFi 5G Ethernet Adapter / RTL8157). "
+        "Plug UACC-Adapter-RJ45-USBC-5GE into a USB 3.2 Gen 2 (10 Gbps) port."
+    )
+    for line in lsusb.splitlines():
+        if "realtek" in line.lower() or "8157" in line.lower():
+            info(line.strip())
 
 usb_ifaces = []
 for p in pathlib.Path("/sys/class/net").iterdir():
@@ -237,10 +257,7 @@ for p in pathlib.Path("/sys/class/net").iterdir():
         usb_ifaces.append(p.name)
 
 default_if = ""
-try:
-    route = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True)
-except Exception:
-    route = ""
+route = run(["ip", "-4", "route", "show", "default"])
 first = route.splitlines()[0] if route.strip() else ""
 parts = first.split()
 if "dev" in parts:
@@ -253,31 +270,46 @@ if usb_ifaces:
     else:
         warn(
             f"Default IPv4 route is {default_if or '(none)'}, not a USB NIC ({', '.join(usb_ifaces)}). "
-            "The 5G USB-C adapter should be the primary LAN path.",
-            "5G USB-C NIC",
+            "The UniFi 5G adapter should be the primary LAN path."
         )
 else:
     warn(
-        "No USB-attached NIC in /sys/class/net. Plug the 5G USB-C adapter into a USB 3.x port.",
-        "5G USB-C NIC",
+        "No USB-attached NIC in /sys/class/net. Plug the UniFi 5G adapter into a 10 Gbps USB-C port."
     )
 
-if default_if:
-    try:
-        out = subprocess.check_output(["ethtool", default_if], text=True, stderr=subprocess.STDOUT)
-    except Exception as e:
-        info(f"ethtool {default_if}: {e}")
-        out = ""
-    speed = ""
-    for line in out.splitlines():
+check_ifaces = list(usb_ifaces)
+if default_if and default_if not in check_ifaces:
+    check_ifaces.append(default_if)
+
+saw_5g = False
+for iface in check_ifaces:
+    et = run(["ethtool", iface])
+    ei = run(["ethtool", "-i", iface])
+    driver = speed = ""
+    for line in ei.splitlines():
+        if line.lower().startswith("driver:"):
+            driver = line.split(":", 1)[-1].strip()
+            info(f"{iface} driver: {driver}")
+    for line in et.splitlines():
         if "Speed:" in line:
             speed = line.split(":", 1)[-1].strip()
-            info(f"Default NIC {default_if} {line.strip()}")
-    if speed.startswith("1000") or speed.startswith("100Mb"):
+            info(f"{iface} {line.strip()}")
+    if driver == "cdc_ncm":
         warn(
-            f"Default NIC {default_if} reports {speed}. A USB 3.x 5G adapter should be 2500Mb/s or 5000Mb/s.",
-            "5G USB-C NIC",
+            f"{iface} is bound to cdc_ncm, not r8152. Stock Ubuntu 26.04 is kernel 7.0; "
+            "in-tree RTL8157 support is Linux 7.1+. See docs/ubuntu-install.md fallback (Realtek r8152)."
         )
+    if "5000" in speed.replace(" ", ""):
+        saw_5g = True
+        ok(f"{iface} Ethernet link {speed}")
+    elif speed and iface in usb_ifaces:
+        warn(
+            f"{iface} Ethernet Speed is {speed}, expected 5000Mb/s on a 5G switch/AP "
+            "(or 2500Mb/s/1000Mb/s only if the far end is slower)."
+        )
+
+if usb_ifaces and not saw_5g:
+    warn("UniFi 5G adapter is not reporting a 5000Mb/s Ethernet link.")
 PY
 }
 
