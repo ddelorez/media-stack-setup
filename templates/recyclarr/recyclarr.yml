@@ -1,8 +1,15 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/recyclarr/recyclarr/master/schemas/config-schema.json
-# TRaSH Guides HD Bluray + WEB (Radarr) and WEB-1080p (Sonarr).
-# API keys are substituted from secrets.yml by Recyclarr (!secret).
-# After first start you can customize quality profiles in the *arr UIs;
-# Recyclarr will re-apply the included templates on its schedule.
+#
+# Default: TRaSH 4K encode profiles (not remux).
+#   Radarr: UHD Bluray + WEB  (trash_id 64fb5f9858489bdac2af690e27c8f42f)
+#           https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#uhd-bluray-web
+#           TRaSH: "High-Quality UHD Encodes (Bluray-2160p)", typical 20-60 GB.
+#           Remux is a different profile ("Remux + WEB 2160p").
+#   Sonarr: WEB-2160p (WEBDL-2160p + WEBRip-2160p only)
+#           include templates sonarr-v4-*-web-2160p
+#
+# HD profiles are also synced so 1080p libraries can use them without a second Recyclarr file.
+# trash_ids: https://recyclarr.dev/reference/config-examples/
 
 radarr:
   movies:
@@ -10,10 +17,15 @@ radarr:
     api_key: !secret radarr_api_key
     delete_old_custom_formats: true
     replace_existing_custom_formats: true
-    include:
-      - template: radarr-quality-definition-movie
-      - template: radarr-quality-profile-hd-bluray-web
-      - template: radarr-custom-formats-hd-bluray-web
+    quality_definition:
+      type: movie
+    quality_profiles:
+      - trash_id: 64fb5f9858489bdac2af690e27c8f42f # UHD Bluray + WEB (4K encodes)
+        reset_unmatched_scores:
+          enabled: true
+      - trash_id: d1d67249d3890e49bc12e275d989a7e9 # HD Bluray + WEB (1080p option)
+        reset_unmatched_scores:
+          enabled: true
 
 sonarr:
   tv:
@@ -23,5 +35,7 @@ sonarr:
     replace_existing_custom_formats: true
     include:
       - template: sonarr-quality-definition-series
+      - template: sonarr-v4-quality-profile-web-2160p
+      - template: sonarr-v4-custom-formats-web-2160p
       - template: sonarr-v4-quality-profile-web-1080p
       - template: sonarr-v4-custom-formats-web-1080p

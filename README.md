@@ -49,7 +49,7 @@ Inside Sonarr/Radarr/SABnzbd:
 
 One `PUID`/`PGID` for every linuxserver-style container, Recyclarr, Seerr, and the files on the share.
 
-Synology treats UIDs **0–1023 as system accounts** (custom permissions ignored). Do not use `1000:1000` against this NAS. Defaults are `1026:65536` (typical extra DSM user + first local group). **Confirm with `id media` on the NAS** and put the real numbers in `.env`. Checklist: [`docs/synology-setup.md`](docs/synology-setup.md).
+Synology treats UIDs **0–1023 as system accounts** (custom permissions ignored). Do not use `1000:1000` against this NAS. Defaults are `1026:65536` (typical extra DSM user + first local group). On the NAS run `id <media user>` and enter those UID/GID values when `setup.sh --phase folders` prompts; it writes `.env` for you. Checklist: [`docs/synology-setup.md`](docs/synology-setup.md).
 
 ## Quick start
 
@@ -71,9 +71,10 @@ The script is interactive. Each phase prints a pass/fail check, then offers the 
 sudo ./setup.sh --phase preflight
 sudo ./setup.sh --phase nvidia    # reboot if it tells you to, then run again
 sudo ./setup.sh --phase docker
+sudo ./setup.sh --phase firewall  # LAN CIDR; will not enable ufw without an SSH allow rule
 sudo ./setup.sh --phase scratch   # type ERASE-SCRATCH-DISKS before mkfs
 sudo ./setup.sh --phase nfs       # NAS IP has no default
-sudo ./setup.sh --phase folders
+sudo ./setup.sh --phase folders   # enter PUID/PGID from NAS `id <user>`
 sudo ./setup.sh --phase secrets   # hidden prompts (read -s); .env mode 600
 sudo ./setup.sh --phase containers
 sudo ./setup.sh --phase summary
@@ -102,9 +103,28 @@ Plex claim tokens expire in about four minutes. Either paste one in the secrets 
 | FileFlows | `http://<host>:19200` |
 | Seerr | `http://<host>:5055` |
 
-Set `LAN_BIND` in `.env` if you need to restrict the bind address. Nothing here is intended to face the internet.
+Published ports stay on `0.0.0.0`. **ufw alone does not filter Docker-published ports** (Docker DNAT runs before ufw INPUT). The firewall phase allows the LAN CIDR in ufw for SSH and the app ports (Plex uses host networking, so INPUT applies), and installs `DOCKER-USER` rules so published container ports are only reachable from that subnet. See [`docs/network.md`](docs/network.md).
 
 Plex and FileFlows get the GPU (`gpus: all` plus a compose device reservation). Plex Pass is required for hardware transcode.
+
+## 4K library (default Recyclarr profiles)
+
+Default Recyclarr config is TRaSH **4K encodes**, not remux:
+
+- Movies: [UHD Bluray + WEB](https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#uhd-bluray-web) — TRaSH describes this as high-quality UHD **encodes** (Bluray-2160p), typically **20–60 GB** per movie. Remux is a different profile (`Remux + WEB 2160p`); this stack does not enable it.
+- TV: WEB-2160p (WEB-DL / WEBRip 2160p only).
+
+1080p TRaSH profiles (HD Bluray + WEB / WEB-1080p) are synced on the same instances so you can pick them per title. To drop 4K entirely, copy `templates/recyclarr/recyclarr-hd-only.yml` over `config/recyclarr/recyclarr.yml` and restart Recyclarr.
+
+**Storage.** 4K encodes are several times a 1080p WEB file. Plan NAS space around tens of GB per movie, not a few GB. The DS1813+ 2x1G bond still caps **one** NFS copy at about 1 Gbps.
+
+**Direct Play first.** Point 4K/HDR clients at a player and display that can Direct Play HEVC + HDR (or Dolby Vision with HDR10 fallback). That avoids a transcode.
+
+**If Plex must transcode 4K/HDR** (phone, browser, SDR TV):
+
+- Hardware transcode on Linux uses **NVDEC** (decode) and **NVENC** (encode) when “Use hardware acceleration when available” is on. Plex documents NVIDIA on Linux from driver **450.66+** (PMS 1.20.2+) and notes GeForce cards can cap concurrent NVENC sessions. Source: [Using Hardware-Accelerated Streaming](https://support.plex.tv/articles/115002178853-using-hardware-accelerated-streaming/) (last modified 27 Oct 2026).
+- **HDR → SDR tone mapping** on Linux + NVIDIA is a Plex Pass feature. Plex requires PMS **v1.29.2+** and NVIDIA driver **470.141.03+**. It covers HDR10 and HDR10-compatible formats (including HDR10+ and DoVi with fallback). Source: [HDR to SDR Tone Mapping](https://support.plex.tv/articles/hdr-to-sdr-tone-mapping/) (last modified 22 Aug 2024).
+- A GTX **1660 Ti** (Turing) meets those driver/GPU bars for NVDEC/NVENC and for Plex’s documented Linux NVIDIA tone mapping. Prefer Direct Play anyway: 4K HDR transcodes are still heavy, burn-in subtitles add CPU, and GeForce session limits apply.
 
 ## What the containers phase wires automatically
 
@@ -112,7 +132,7 @@ Plex and FileFlows get the GPU (`gpus: all` plus a compose device reservation). 
 - Sonarr/Radarr root folders and SABnzbd as download client
 - Prowlarr applications → Sonarr and Radarr (full sync). **Indexers are manual** (your API keys)
 - Bazarr → Sonarr and Radarr
-- Recyclarr `secrets.yml` from the *arr API keys (HD Bluray+WEB / WEB-1080p templates)
+- Recyclarr `secrets.yml` from the *arr API keys (UHD Bluray+WEB / WEB-2160p, plus HD profiles)
 - Seerr → Sonarr/Radarr **if** Seerr already has an API key (usually after the wizard)
 
 ## Manual leftover
@@ -134,6 +154,7 @@ sudo ./setup.sh --phase <name>
 | Symptom | What to do |
 |---|---|
 | NVIDIA phase asks for reboot | Reboot, then `--phase nvidia` again (needs a working `nvidia-smi`, then a GPU test container) |
+| Locked out after firewall | From a console: `sudo ufw disable`. The phase refuses to enable ufw unless SSH from the LAN CIDR is already allowed. |
 | Scratch format aborted | Safe. Nothing is wiped until you type `ERASE-SCRATCH-DISKS` |
 | Boot disk filling | Scratch vanished. Check `findmnt /mnt/scratch-*`, `lsblk`, and that fstab has **no** `nofail` on those lines. Docker should refuse to start without the mounts |
 | NFS permission denied / nobody:nogroup | NFSv4 domain mismatch or UID not in DSM 1024–20000. Match `idmapd` Domain to DSM Advanced Settings; match `PUID`/`PGID` to `id media` on the NAS |

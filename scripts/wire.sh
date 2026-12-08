@@ -342,7 +342,8 @@ ${C_BOLD}Manual steps remaining${C_RESET}
     - First sync: docker exec recyclarr recyclarr sync
     - If include templates fail on v9, run:
         docker exec recyclarr recyclarr config list templates
-        docker exec recyclarr recyclarr config create -t hd-bluray-web
-        docker exec recyclarr recyclarr config create -t web-1080p
+        docker exec recyclarr recyclarr config list quality-profiles
+        docker exec recyclarr recyclarr config create -t uhd-bluray-web
+        docker exec recyclarr recyclarr config create -t web-2160p
 EOF
 }

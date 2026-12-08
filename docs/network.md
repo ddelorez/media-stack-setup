@@ -34,3 +34,17 @@ What LACP *does* buy you:
 The Omen’s 5G NIC does not change that single-flow ceiling toward the DS1813+. It mainly keeps the host from being the bottleneck when several LAN clients talk to Plex at once, or when the host also uses a faster path to other devices.
 
 For NFS, the mount uses `vers=4.0` (the DS1813+ maximum), `rsize`/`wsize` 1 MiB, `hard`, and `_netdev`. See `docs/synology-setup.md`.
+
+## Firewall (ufw and Docker)
+
+`sudo ./setup.sh --phase firewall` prompts for a LAN CIDR. It:
+
+1. Allows that subnet to SSH **before** enabling ufw, and refuses to enable if that rule is missing (also keeps the current SSH client if it sits outside the CIDR).
+2. Allows that subnet to the app TCP ports: 32400, 8080, 9696, 8989, 7878, 6767, 19200, 5055.
+3. Installs a oneshot unit that fills Docker’s **DOCKER-USER** chain: established flows, RETURN for the LAN CIDR, DROP otherwise.
+
+**Why DOCKER-USER exists.** Docker publishes container ports with DNAT in the `nat` table. That traffic never hits ufw’s `INPUT`/`OUTPUT` rules. Docker’s own docs: [Packet filtering and firewalls](https://docs.docker.com/engine/network/packet-filtering-firewalls/) (“Docker and ufw”) and [Docker with iptables](https://docs.docker.com/engine/network/firewall-iptables/) (`DOCKER-USER` is the place for user policy; example: allow only a subnet).
+
+Plex uses `network_mode: host`, so 32400 **does** go through ufw INPUT. FileFlows, Seerr, and the *arrs are published on `0.0.0.0` and need DOCKER-USER.
+
+`--dry-run` prints this phase without enabling ufw. Re-run `--phase firewall` is idempotent (old `media-stack` iptables comments are removed first).

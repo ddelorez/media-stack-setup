@@ -26,7 +26,7 @@ Usage:
                                   (never skips the scratch-disk erase phrase)
 
 Phases:
-  preflight  nvidia  docker  scratch  nfs  folders  secrets  containers  summary
+  preflight  nvidia  docker  firewall  scratch  nfs  folders  secrets  containers  summary
 
 Logs: ./logs/setup.log  (secret values are stripped)
 EOF
@@ -291,6 +291,122 @@ EOF
   phase_pass docker
 }
 
+# --- firewall (ufw + DOCKER-USER) ------------------------------------------
+ssh_listen_port() {
+  local port
+  port="$(awk '/^[Pp]ort[[:space:]]+[0-9]+/{print $2; exit}' /etc/ssh/sshd_config 2>/dev/null || true)"
+  printf '%s' "${port:-22}"
+}
+
+valid_cidr() {
+  python3 - "$1" <<'PY'
+import ipaddress, sys
+try:
+    net = ipaddress.ip_network(sys.argv[1], strict=False)
+except Exception:
+    raise SystemExit(1)
+if net.prefixlen == 0:
+    raise SystemExit(1)
+raise SystemExit(0)
+PY
+}
+
+ufw_has_ssh_from() {
+  local cidr="$1" port="$2"
+  ufw status | grep -E "^${port}/tcp" | grep -q "${cidr}"
+}
+
+apply_docker_user_persist() {
+  local cidr="$1"
+  local conf_dir="/etc/media-stack"
+  local conf="${conf_dir}/firewall.conf"
+  local dest="/usr/local/sbin/media-stack-docker-user.sh"
+  if ((DRY_RUN)); then
+    info "[dry-run] write ${conf} LAN_SUBNET=${cidr}"
+    info "[dry-run] install ${dest} and enable media-stack-docker-user.service"
+    return 0
+  fi
+  mkdir -p "${conf_dir}"
+  printf 'LAN_SUBNET=%s\n' "${cidr}" >"${conf}"
+  chmod 644 "${conf}"
+  install -m 0755 "${ROOT}/scripts/docker-user-firewall.sh" "${dest}"
+  install -m 0644 "${ROOT}/systemd/media-stack-docker-user.service" /etc/systemd/system/media-stack-docker-user.service
+  systemctl daemon-reload
+  systemctl enable --now media-stack-docker-user.service
+}
+
+phase_firewall() {
+  header "Firewall (ufw + Docker DOCKER-USER)"
+  need_root
+  local cidr ssh_port client_ip
+  load_env
+  info "Docker published ports skip ufw INPUT (DNAT in the nat table)."
+  info "Docs: https://docs.docker.com/engine/network/packet-filtering-firewalls/"
+  info "Restriction for those ports uses the DOCKER-USER chain:"
+  info "https://docs.docker.com/engine/network/firewall-iptables/"
+  info "Plex uses host networking, so it is filtered by ufw INPUT."
+  if ((DRY_RUN)); then
+    info "[dry-run] would prompt for LAN subnet, allow SSH from that subnet, refuse to enable ufw without an SSH rule,"
+    info "[dry-run] allow app ports from the LAN, and install DOCKER-USER persist (RETURN for LAN, DROP otherwise)"
+    phase_pass firewall
+    return 0
+  fi
+  run apt-get install -y ufw iptables
+  ssh_port="$(ssh_listen_port)"
+  client_ip="${SSH_CLIENT%% *}"
+  read_value "LAN subnet CIDR (example 192.168.1.0/24, no default)" cidr "${LAN_SUBNET:-}"
+  if [[ -z "${cidr}" ]]; then
+    die "LAN subnet is required"
+  fi
+  if ! valid_cidr "${cidr}"; then
+    die "Not a usable CIDR (refuse 0.0.0.0/0): ${cidr}"
+  fi
+  env_set LAN_SUBNET "${cidr}"
+
+  info "SSH listen port: ${ssh_port}"
+  if [[ -n "${client_ip}" ]]; then
+    info "Current SSH client: ${client_ip}"
+    if ! python3 - "${client_ip}" "${cidr}" <<'PY'
+import ipaddress, sys
+ip = ipaddress.ip_address(sys.argv[1])
+net = ipaddress.ip_network(sys.argv[2], strict=False)
+raise SystemExit(0 if ip in net else 1)
+PY
+    then
+      warn "SSH client ${client_ip} is outside ${cidr}; adding a host rule so this session is not dropped"
+      run ufw allow from "${client_ip}" to any port "${ssh_port}" proto tcp comment 'media-stack-ssh-session'
+    fi
+  fi
+
+  run ufw default deny incoming
+  run ufw default allow outgoing
+  run ufw allow from "${cidr}" to any port "${ssh_port}" proto tcp comment 'media-stack-ssh'
+  local port
+  for port in 32400 8080 9696 8989 7878 6767 19200 5055; do
+    run ufw allow from "${cidr}" to any port "${port}" proto tcp comment "media-stack-${port}"
+  done
+
+  if ! ufw_has_ssh_from "${cidr}" "${ssh_port}"; then
+    die "Refusing to enable ufw: no ${ssh_port}/tcp allow from ${cidr}. That would lock you out."
+  fi
+  ok "SSH allow from ${cidr} to ${ssh_port}/tcp is present"
+  run ufw --force enable
+  if ! ufw status | grep -qi 'Status: active'; then
+    phase_fail firewall "ufw did not report active"
+  fi
+  ok "ufw active"
+
+  apply_docker_user_persist "${cidr}"
+  if ! iptables -S DOCKER-USER | grep -q 'comment media-stack'; then
+    phase_fail firewall "DOCKER-USER is missing media-stack rules"
+  fi
+  if ! iptables -S DOCKER-USER | grep -q -- '-j DROP'; then
+    phase_fail firewall "DOCKER-USER is missing the LAN drop rule"
+  fi
+  ok "DOCKER-USER allows ${cidr} and drops other forwarded Docker traffic"
+  phase_pass firewall
+}
+
 # --- 4. scratch disks -------------------------------------------------------
 select_disk() {
   local role="$1"
@@ -495,13 +611,41 @@ phase_folders() {
   header "6. Folders and permissions"
   need_root
   load_env
+  info "Match PUID/PGID to the Synology media user. On the NAS run: id <media user>"
+  info "DSM treats UIDs 0-1023 as system accounts (custom permissions ignored)."
+  info "https://kb.synology.com/en-us/DSM/tutorial/UID_GID_reserved_by_Synology"
+  info "Defaults 1026:65536 are only typical first extra user + first local group."
   if ((DRY_RUN)); then
-    info "[dry-run] would create user ${MEDIA_USER} (${PUID}:${PGID}), lowercase movies/tv/usenet tree, chown, scratch sentinels"
+    info "[dry-run] would prompt for PUID/PGID/MEDIA_USER (default ${PUID}:${PGID} ${MEDIA_USER})"
+    info "[dry-run] would create that account, lowercase movies/tv/usenet tree, chown, scratch sentinels"
     phase_pass folders
     return 0
   fi
+  local entered_puid entered_pgid entered_user
+  read_value "PUID from Synology id <user> (numeric UID)" entered_puid "${PUID}"
+  read_value "PGID from Synology id <user> (numeric GID)" entered_pgid "${PGID}"
+  read_value "Linux account name to create/use" entered_user "${MEDIA_USER}"
+  PUID="${entered_puid}"
+  PGID="${entered_pgid}"
+  MEDIA_USER="${entered_user}"
+  MEDIA_GROUP="${MEDIA_GROUP:-media}"
+  if [[ ! "${PUID}" =~ ^[0-9]+$ || ! "${PGID}" =~ ^[0-9]+$ ]]; then
+    die "PUID and PGID must be numeric"
+  fi
+  if ((PUID < 1024)); then
+    die "PUID ${PUID} is in Synology's system range 0-1023. Use a DSM local user (1024-20000)."
+  fi
+  env_set PUID "${PUID}"
+  env_set PGID "${PGID}"
+  env_set MEDIA_USER "${MEDIA_USER}"
+  env_set MEDIA_GROUP "${MEDIA_GROUP}"
   if ! getent group "${MEDIA_GROUP}" >/dev/null; then
-    run groupadd -g "${PGID}" "${MEDIA_GROUP}"
+    if getent group "${PGID}" >/dev/null; then
+      MEDIA_GROUP="$(getent group "${PGID}" | cut -d: -f1)"
+      warn "GID ${PGID} already belongs to group ${MEDIA_GROUP}; using that name"
+    else
+      run groupadd -g "${PGID}" "${MEDIA_GROUP}"
+    fi
   else
     ok "group ${MEDIA_GROUP} exists"
   fi
@@ -551,6 +695,7 @@ phase_folders() {
     run mkdir -p "${d}"
   done
   run cp -n "${ROOT}/templates/recyclarr/recyclarr.yml" "${CONFIG_ROOT}/recyclarr/recyclarr.yml"
+  run cp -n "${ROOT}/templates/recyclarr/recyclarr-hd-only.yml" "${CONFIG_ROOT}/recyclarr/recyclarr-hd-only.yml"
   run cp -n "${ROOT}/templates/recyclarr/settings.yml" "${CONFIG_ROOT}/recyclarr/settings.yml"
   if ((DRY_RUN)); then
     info "[dry-run] chown ${PUID}:${PGID}"
@@ -847,6 +992,7 @@ run_named_phase() {
     secrets) phase_secrets ;;
     containers) phase_containers ;;
     summary) phase_summary ;;
+    firewall) phase_firewall ;;
     *) die "Unknown phase: ${name}" ;;
   esac
 }
@@ -861,6 +1007,8 @@ offer_next nvidia
 phase_nvidia
 offer_next docker
 phase_docker
+offer_next firewall
+phase_firewall
 offer_next scratch
 phase_scratch
 offer_next nfs
