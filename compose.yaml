@@ -1,0 +1,291 @@
+# Usenet media stack. Image tags are pinned; provenance is in docs/images.md.
+# Single /data bind for SABnzbd + Sonarr + Radarr so complete downloads and
+# libraries share one mount and imports can hardlink.
+name: media-stack
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-restart: &default-restart
+  unless-stopped
+
+x-gpu: &gpu
+  driver: nvidia
+  count: all
+  capabilities: [gpu]
+
+x-common-env: &common-env
+  PUID: ${PUID:-1026}
+  PGID: ${PGID:-65536}
+  UMASK: ${UMASK:-002}
+  TZ: ${TZ:-America/Chicago}
+
+x-media-bind: &media-bind
+  type: bind
+  source: ${MEDIA_ROOT:-/mnt/media}
+  target: /data
+  bind:
+    propagation: rslave
+    create_host_path: false
+
+services:
+  plex:
+    image: lscr.io/linuxserver/plex:1.43.6
+    container_name: plex
+    network_mode: host
+    restart: *default-restart
+    logging: *default-logging
+    environment:
+      <<: *common-env
+      VERSION: docker
+      PLEX_CLAIM: ${PLEX_CLAIM:-}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+    gpus: all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - *gpu
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${CONFIG_ROOT:-./config}/plex:/config
+      - *media-bind
+      - type: bind
+        source: ${SCRATCH_TEMP:-/mnt/scratch-temp}/plex-transcode
+        target: /transcode
+        bind:
+          propagation: rslave
+          create_host_path: false
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS -o /dev/null http://127.0.0.1:32400/identity && grep -qx scratch-temp /transcode/.media-stack-disk",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  sabnzbd:
+    image: lscr.io/linuxserver/sabnzbd:5.1.3
+    container_name: sabnzbd
+    restart: *default-restart
+    logging: *default-logging
+    environment:
+      <<: *common-env
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${LAN_BIND:-0.0.0.0}:8080:8080"
+    volumes:
+      - ${CONFIG_ROOT:-./config}/sabnzbd:/config
+      - *media-bind
+      - type: bind
+        source: ${SCRATCH_INCOMPLETE:-/mnt/scratch-incomplete}
+        target: /incomplete
+        bind:
+          propagation: rslave
+          create_host_path: false
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS -o /dev/null 'http://127.0.0.1:8080/api?mode=version' && grep -qx scratch-incomplete /incomplete/.media-stack-disk",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:3.1.0
+    container_name: prowlarr
+    restart: *default-restart
+    logging: *default-logging
+    environment:
+      <<: *common-env
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${LAN_BIND:-0.0.0.0}:9696:9696"
+    volumes:
+      - ${CONFIG_ROOT:-./config}/prowlarr:/config
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9696/ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:4.0.20
+    container_name: sonarr
+    restart: *default-restart
+    logging: *default-logging
+    environment:
+      <<: *common-env
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${LAN_BIND:-0.0.0.0}:8989:8989"
+    volumes:
+      - ${CONFIG_ROOT:-./config}/sonarr:/config
+      - *media-bind
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8989/ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:7.0.3
+    container_name: radarr
+    restart: *default-restart
+    logging: *default-logging
+    environment:
+      <<: *common-env
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${LAN_BIND:-0.0.0.0}:7878:7878"
+    volumes:
+      - ${CONFIG_ROOT:-./config}/radarr:/config
+      - *media-bind
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:7878/ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:1.6.2
+    container_name: bazarr
+    restart: *default-restart
+    logging: *default-logging
+    environment:
+      <<: *common-env
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${LAN_BIND:-0.0.0.0}:6767:6767"
+    volumes:
+      - ${CONFIG_ROOT:-./config}/bazarr:/config
+      - *media-bind
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:6767/"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+
+  fileflows:
+    image: revenz/fileflows:26.11
+    container_name: fileflows
+    restart: *default-restart
+    logging: *default-logging
+    environment:
+      TZ: ${TZ:-America/Chicago}
+      PUID: ${PUID:-1026}
+      PGID: ${PGID:-65536}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video,graphics
+    gpus: all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - *gpu
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${LAN_BIND:-0.0.0.0}:19200:5000"
+    volumes:
+      - ${CONFIG_ROOT:-./config}/fileflows/data:/app/Data
+      - ${CONFIG_ROOT:-./config}/fileflows/logs:/app/Logs
+      - *media-bind
+      - type: bind
+        source: ${SCRATCH_TEMP:-/mnt/scratch-temp}/fileflows
+        target: /temp
+        bind:
+          propagation: rslave
+          create_host_path: false
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS -o /dev/null http://127.0.0.1:5000/ && grep -qx scratch-temp /temp/.media-stack-disk",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+
+  recyclarr:
+    image: ghcr.io/recyclarr/recyclarr:9.0.0
+    container_name: recyclarr
+    restart: *default-restart
+    logging: *default-logging
+    user: "${PUID:-1026}:${PGID:-65536}"
+    environment:
+      TZ: ${TZ:-America/Chicago}
+      RECYCLARR_API_KEY: ${RECYCLARR_API_KEY:-changeme-must-be-at-least-32-chars}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - ${CONFIG_ROOT:-./config}/recyclarr:/config
+    healthcheck:
+      test: ["CMD", "recyclarr", "--version"]
+      interval: 60s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  seerr:
+    image: ghcr.io/seerr-team/seerr:v3.5.2
+    container_name: seerr
+    init: true
+    restart: *default-restart
+    logging: *default-logging
+    user: "${PUID:-1026}:${PGID:-65536}"
+    environment:
+      LOG_LEVEL: info
+      TZ: ${TZ:-America/Chicago}
+      PORT: "5055"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "${LAN_BIND:-0.0.0.0}:5055:5055"
+    volumes:
+      - ${CONFIG_ROOT:-./config}/seerr:/app/config
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--no-verbose",
+          "--tries=1",
+          "--spider",
+          "http://127.0.0.1:5055/api/v1/settings/public",
+        ]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+
+networks:
+  default:
+    name: media-stack

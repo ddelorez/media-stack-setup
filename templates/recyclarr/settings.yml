@@ -1,0 +1,6 @@
+# Recyclarr v9 server settings. Schedule moved here from CRON_SCHEDULE.
+# https://recyclarr.dev/guide/upgrade-guide/v9.0/
+schedule:
+  cron: "30 4 * * *"
+logging:
+  format: text
