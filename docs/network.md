@@ -4,9 +4,9 @@
 
 ## Omen: 5G USB-C NIC
 
-The media host is expected to use a 5 Gbps USB-C Ethernet adapter as its LAN path to the rest of the network.
+The media host is expected to use a 5 Gbps USB-C Ethernet adapter as its LAN path to the rest of the network. Detection, driver, and netplan (including making it the default route) are in [`ubuntu-install.md` §5](ubuntu-install.md#5-5g-usb-c-nic).
 
-- Identify the interface after boot: `ip -br link` and `lshw -class network -short`.
+- Identify the interface after boot: `ip -br link`, `lsusb`, `ethtool -i <iface>`, and `lshw -class network -short`.
 - Prefer a USB 3.x / USB4 port that is wired to a high-speed controller; a USB 2.0 fallback will cap well below 1G.
 - Configure IPv4 with netplan (`/etc/netplan/`) or NetworkManager. Give the host a **static DHCP reservation** or a static address on the same subnet as the Synology.
 - Do not bond the 5G NIC with a slower onboard NIC unless you know the hashing implications. For a single client talking to a 2x1G NAS bond, one extra 1G path on the Omen does not raise a single TCP stream.

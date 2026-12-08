@@ -78,10 +78,214 @@ offer_next() {
   exit 0
 }
 
+doc_see() {
+  warn "See docs/ubuntu-install.md — $*"
+}
+
+preflight_firmware() {
+  local sb
+  if [[ -d /sys/firmware/efi ]]; then
+    ok "Firmware: UEFI"
+  else
+    warn "Firmware is not UEFI (no /sys/firmware/efi). This project expects UEFI boot."
+    doc_see "BIOS/UEFI (HP Omen)"
+  fi
+  if command -v mokutil >/dev/null 2>&1; then
+    sb="$(mokutil --sb-state 2>/dev/null || true)"
+    if echo "${sb}" | grep -qi 'SecureBoot enabled'; then
+      ok "Secure Boot enabled (ubuntu-drivers installs signed modules by default)"
+    elif echo "${sb}" | grep -qi 'SecureBoot disabled'; then
+      ok "Secure Boot disabled (unsigned DKMS NVIDIA modules can load)"
+    elif [[ -n "${sb}" ]]; then
+      info "Secure Boot: ${sb}"
+    fi
+  fi
+}
+
+preflight_ssh() {
+  if dpkg -s openssh-server >/dev/null 2>&1; then
+    ok "openssh-server installed"
+  else
+    warn "openssh-server is not installed. Tick Install OpenSSH server in the installer, or apt install it."
+    doc_see "Installer choices (SSH)"
+  fi
+  if systemctl is-active --quiet ssh 2>/dev/null || systemctl is-active --quiet sshd 2>/dev/null; then
+    ok "SSH service is active"
+  else
+    warn "SSH service is not active."
+    doc_see "Installer choices (SSH) / First boot"
+  fi
+}
+
+preflight_disks() {
+  python3 - <<'PY' || true
+import json, subprocess, sys
+
+def warn(msg, section):
+    print(f"WARN|{msg}|{section}", flush=True)
+
+def ok(msg):
+    print(f"OK|{msg}", flush=True)
+
+try:
+    raw = subprocess.check_output(
+        ["lsblk", "-J", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINT,TRAN,SIZE"],
+        text=True,
+    )
+except Exception as e:
+    warn(f"lsblk failed: {e}", "Installer choices (disks)")
+    sys.exit(0)
+
+data = json.loads(raw).get("blockdevices") or []
+sata_disks = []
+issues = []
+
+def walk(dev, disk_tran, disk_name):
+    tran = dev.get("tran") or disk_tran
+    name = dev.get("name")
+    dtype = dev.get("type")
+    if dtype == "disk":
+        disk_tran, disk_name = tran, name
+        if disk_tran == "sata":
+            sata_disks.append(name)
+    if disk_tran == "sata":
+        mp = dev.get("mountpoint") or ""
+        fs = dev.get("fstype") or ""
+        if fs or mp:
+            issues.append((disk_name, name, fs, mp))
+    for ch in dev.get("children") or []:
+        walk(ch, disk_tran, disk_name)
+
+for d in data:
+    walk(d, d.get("tran"), d.get("name"))
+
+if not sata_disks:
+    warn(
+        "No SATA disks visible. Scratch phase expects two ~500 GB SATA SSDs left unformatted.",
+        "Installer choices (disks — NVMe only)",
+    )
+else:
+    ok(f"SATA disks: {', '.join(sata_disks)}")
+    if len(sata_disks) < 2:
+        warn(
+            f"Expected two SATA SSDs for scratch; found {len(sata_disks)}.",
+            "Installer choices (disks — NVMe only)",
+        )
+
+seen = set()
+for disk_name, name, fs, mp in issues:
+    key = (disk_name, name, fs, mp)
+    if key in seen:
+        continue
+    seen.add(key)
+    extra = []
+    if fs:
+        extra.append(f"fstype={fs}")
+    if mp:
+        extra.append(f"mounted on {mp}")
+    warn(
+        f"SATA disk {disk_name} ({name}) is already partitioned or mounted ({', '.join(extra)}). "
+        "Installer should have left both SATA SSDs untouched; scratch phase will format them.",
+        "Installer choices (disks — NVMe only)",
+    )
+
+try:
+    src = subprocess.check_output(["findmnt", "-n", "-o", "SOURCE", "/"], text=True).strip()
+except Exception:
+    src = ""
+if src:
+    try:
+        tree = subprocess.check_output(
+            ["lsblk", "-s", "-n", "-o", "NAME,TYPE,TRAN", src],
+            text=True,
+        )
+    except Exception:
+        tree = ""
+    trans = {line.split()[-1] for line in tree.splitlines() if line.strip()}
+    if "nvme" in trans:
+        ok(f"Root {src} is on NVMe")
+    elif trans:
+        warn(
+            f"Root {src} does not look like NVMe (lsblk: {tree.strip()!r}). OS should be on the 512 GB NVMe only.",
+            "Installer choices (disks — NVMe only)",
+        )
+PY
+}
+
+preflight_nics() {
+  python3 - <<'PY' || true
+import os, pathlib, subprocess
+
+def warn(msg, section):
+    print(f"WARN|{msg}|{section}", flush=True)
+
+def ok(msg):
+    print(f"OK|{msg}", flush=True)
+
+def info(msg):
+    print(f"INFO|{msg}", flush=True)
+
+usb_ifaces = []
+for p in pathlib.Path("/sys/class/net").iterdir():
+    if p.name == "lo":
+        continue
+    dev = p / "device"
+    if not dev.exists():
+        continue
+    target = os.path.realpath(dev)
+    if "usb" in target.lower():
+        usb_ifaces.append(p.name)
+
+default_if = ""
+try:
+    route = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True)
+except Exception:
+    route = ""
+first = route.splitlines()[0] if route.strip() else ""
+parts = first.split()
+if "dev" in parts:
+    default_if = parts[parts.index("dev") + 1]
+
+if usb_ifaces:
+    ok("USB network interfaces: " + ", ".join(usb_ifaces))
+    if default_if and default_if in usb_ifaces:
+        ok(f"Default route uses USB NIC {default_if}")
+    else:
+        warn(
+            f"Default IPv4 route is {default_if or '(none)'}, not a USB NIC ({', '.join(usb_ifaces)}). "
+            "The 5G USB-C adapter should be the primary LAN path.",
+            "5G USB-C NIC",
+        )
+else:
+    warn(
+        "No USB-attached NIC in /sys/class/net. Plug the 5G USB-C adapter into a USB 3.x port.",
+        "5G USB-C NIC",
+    )
+
+if default_if:
+    try:
+        out = subprocess.check_output(["ethtool", default_if], text=True, stderr=subprocess.STDOUT)
+    except Exception as e:
+        info(f"ethtool {default_if}: {e}")
+        out = ""
+    speed = ""
+    for line in out.splitlines():
+        if "Speed:" in line:
+            speed = line.split(":", 1)[-1].strip()
+            info(f"Default NIC {default_if} {line.strip()}")
+    if speed.startswith("1000") or speed.startswith("100Mb"):
+        warn(
+            f"Default NIC {default_if} reports {speed}. A USB 3.x 5G adapter should be 2500Mb/s or 5000Mb/s.",
+            "5G USB-C NIC",
+        )
+PY
+}
+
 # --- 1. preflight -----------------------------------------------------------
 phase_preflight() {
   header "1. Preflight"
-  local os_id os_ver pkg missing ufw_status
+  local os_id os_ver pkg missing ufw_status line kind msg section
+  info "Bare-metal Ubuntu 26.04 install (step 0): docs/ubuntu-install.md"
   if [[ ! -f /etc/os-release ]]; then
     phase_fail preflight "/etc/os-release missing"
   fi
@@ -92,16 +296,18 @@ phase_preflight() {
   info "OS: ${PRETTY_NAME:-${os_id} ${os_ver}}"
   if [[ "${os_id}" != "ubuntu" ]]; then
     warn "Expected Ubuntu; continuing anyway (${os_id})"
+    doc_see "Prep / Installer choices"
   fi
   if [[ "${os_ver}" != "26.04" ]]; then
     warn "Target is Ubuntu 26.04; this host reports ${os_ver}"
+    doc_see "Prep: ISO, checksum, USB"
   else
     ok "Ubuntu 26.04"
   fi
 
   missing=()
   for pkg in curl ca-certificates gnupg lsb-release jq python3 awk sed grep iproute2 \
-    util-linux mount nfs-common pciutils usbutils smartmontools; do
+    util-linux mount nfs-common pciutils usbutils smartmontools ethtool mokutil; do
     if dpkg -s "${pkg}" >/dev/null 2>&1; then
       ok "package ${pkg}"
     else
@@ -126,6 +332,9 @@ phase_preflight() {
     warn "ghcr.io not reachable; Recyclarr/Seerr pulls will fail later"
   fi
 
+  preflight_firmware
+  preflight_ssh
+
   info "Block devices:"
   lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,TRAN,MODEL || true
   info "Disk IDs (use these in the scratch phase):"
@@ -137,12 +346,33 @@ phase_preflight() {
       printf '  %s -> %s\n' "${id}" "$(readlink -f "${id}" 2>/dev/null || true)"
     done
   fi
+  while IFS='|' read -r kind msg section; do
+    [[ -z "${kind}" ]] && continue
+    case "${kind}" in
+      OK) ok "${msg}" ;;
+      WARN) warn "${msg}"; doc_see "${section}" ;;
+      INFO) info "${msg}" ;;
+    esac
+  done < <(preflight_disks)
+
   info "NICs:"
   ip -br link || true
   ip -br addr || true
   if command -v lshw >/dev/null 2>&1; then
     lshw -class network -short 2>/dev/null || true
   fi
+  if command -v lsusb >/dev/null 2>&1; then
+    lsusb || true
+  fi
+  while IFS='|' read -r kind msg section; do
+    [[ -z "${kind}" ]] && continue
+    case "${kind}" in
+      OK) ok "${msg}" ;;
+      WARN) warn "${msg}"; doc_see "${section}" ;;
+      INFO) info "${msg}" ;;
+    esac
+  done < <(preflight_nics)
+
   info "GPU:"
   if command -v lspci >/dev/null 2>&1; then
     lspci -nn | grep -iE 'vga|3d|nvidia' || warn "No NVIDIA PCI device visible"

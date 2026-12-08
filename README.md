@@ -53,9 +53,11 @@ Synology treats UIDs **0–1023 as system accounts** (custom permissions ignored
 
 ## Quick start
 
-On the Synology, finish [`docs/synology-setup.md`](docs/synology-setup.md) first (share, NFS v4 + domain, AUTH_SYS / no mapping, user IDs, LACP).
+**Step 0.** Fresh Ubuntu Server **26.04** on the Omen (NVMe only; leave the SATA SSDs blank): [`docs/ubuntu-install.md`](docs/ubuntu-install.md). That covers ISO checksum, HP BIOS/UEFI and Secure Boot vs NVIDIA, installer choices, first-boot `apt`/SSH, and the 5G USB-C NIC. `setup.sh` does not do those steps.
 
-On the Omen:
+On the Synology, finish [`docs/synology-setup.md`](docs/synology-setup.md) (share, NFS v4 + domain, AUTH_SYS / no mapping, user IDs, LACP).
+
+Then on the Omen:
 
 ```bash
 sudo apt-get update
@@ -195,6 +197,7 @@ Configs live in `./config/` on the NVMe. Media on the NAS is untouched.
 
 ## Docs
 
+- [`docs/ubuntu-install.md`](docs/ubuntu-install.md) — step 0: Ubuntu 26.04 on the Omen (ISO, BIOS, installer, 5G NIC)
 - [`docs/synology-setup.md`](docs/synology-setup.md) — DSM 7.1 NFS, user IDs, LACP (with KB URLs)
-- [`docs/network.md`](docs/network.md) — 5G NIC and 2x1G bond limits
+- [`docs/network.md`](docs/network.md) — 5G NIC and 2x1G bond limits; Plex Remote Access
 - [`docs/images.md`](docs/images.md) — image tag provenance
