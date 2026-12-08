@@ -319,6 +319,9 @@ ${C_BOLD}Manual steps remaining${C_RESET}
     - Add libraries: Movies -> /data/movies , TV -> /data/tv
     - Settings -> Transcoder: set transcode directory to /transcode
     - Enable hardware acceleration (NVIDIA NVENC). Plex Pass is required.
+    - Remote Access is not automated: Ubiquiti port-forward to 32400, then
+      Settings > Server > Remote Access → Manually specify public port
+      (see README / docs/network.md).
 
   Prowlarr
     - Add Usenet indexers (API keys are yours; not stored in this repo).
@@ -342,7 +345,8 @@ ${C_BOLD}Manual steps remaining${C_RESET}
     - First sync: docker exec recyclarr recyclarr sync
     - If include templates fail on v9, run:
         docker exec recyclarr recyclarr config list templates
-        docker exec recyclarr recyclarr config create -t hd-bluray-web
-        docker exec recyclarr recyclarr config create -t web-1080p
+        docker exec recyclarr recyclarr config list quality-profiles
+        docker exec recyclarr recyclarr config create -t uhd-bluray-web
+        docker exec recyclarr recyclarr config create -t web-2160p
 EOF
 }

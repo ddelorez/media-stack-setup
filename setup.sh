@@ -78,10 +78,246 @@ offer_next() {
   exit 0
 }
 
+doc_see() {
+  warn "See docs/ubuntu-install.md — $*"
+}
+
+preflight_firmware() {
+  local sb
+  if [[ -d /sys/firmware/efi ]]; then
+    ok "Firmware: UEFI"
+  else
+    warn "Firmware is not UEFI (no /sys/firmware/efi). This project expects UEFI boot."
+    doc_see "BIOS/UEFI (HP Omen)"
+  fi
+  if command -v mokutil >/dev/null 2>&1; then
+    sb="$(mokutil --sb-state 2>/dev/null || true)"
+    if echo "${sb}" | grep -qi 'SecureBoot enabled'; then
+      ok "Secure Boot enabled (ubuntu-drivers installs signed modules by default)"
+    elif echo "${sb}" | grep -qi 'SecureBoot disabled'; then
+      ok "Secure Boot disabled (unsigned DKMS NVIDIA modules can load)"
+    elif [[ -n "${sb}" ]]; then
+      info "Secure Boot: ${sb}"
+    fi
+  fi
+}
+
+preflight_ssh() {
+  if dpkg -s openssh-server >/dev/null 2>&1; then
+    ok "openssh-server installed"
+  else
+    warn "openssh-server is not installed. Tick Install OpenSSH server in the installer, or apt install it."
+    doc_see "Installer choices (SSH)"
+  fi
+  if systemctl is-active --quiet ssh 2>/dev/null || systemctl is-active --quiet sshd 2>/dev/null; then
+    ok "SSH service is active"
+  else
+    warn "SSH service is not active."
+    doc_see "Installer choices (SSH) / First boot"
+  fi
+}
+
+preflight_disks() {
+  python3 - <<'PY' || true
+import json, subprocess, sys
+
+def warn(msg, section):
+    print(f"WARN|{msg}|{section}", flush=True)
+
+def ok(msg):
+    print(f"OK|{msg}", flush=True)
+
+try:
+    raw = subprocess.check_output(
+        ["lsblk", "-J", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINT,TRAN,SIZE"],
+        text=True,
+    )
+except Exception as e:
+    warn(f"lsblk failed: {e}", "Installer choices (disks)")
+    sys.exit(0)
+
+data = json.loads(raw).get("blockdevices") or []
+sata_disks = []
+issues = []
+
+def walk(dev, disk_tran, disk_name):
+    tran = dev.get("tran") or disk_tran
+    name = dev.get("name")
+    dtype = dev.get("type")
+    if dtype == "disk":
+        disk_tran, disk_name = tran, name
+        if disk_tran == "sata":
+            sata_disks.append(name)
+    if disk_tran == "sata":
+        mp = dev.get("mountpoint") or ""
+        fs = dev.get("fstype") or ""
+        if fs or mp:
+            issues.append((disk_name, name, fs, mp))
+    for ch in dev.get("children") or []:
+        walk(ch, disk_tran, disk_name)
+
+for d in data:
+    walk(d, d.get("tran"), d.get("name"))
+
+if not sata_disks:
+    warn(
+        "No SATA disks visible. Scratch phase expects two ~500 GB SATA SSDs left unformatted.",
+        "Installer choices (disks — NVMe only)",
+    )
+else:
+    ok(f"SATA disks: {', '.join(sata_disks)}")
+    if len(sata_disks) < 2:
+        warn(
+            f"Expected two SATA SSDs for scratch; found {len(sata_disks)}.",
+            "Installer choices (disks — NVMe only)",
+        )
+
+seen = set()
+for disk_name, name, fs, mp in issues:
+    key = (disk_name, name, fs, mp)
+    if key in seen:
+        continue
+    seen.add(key)
+    extra = []
+    if fs:
+        extra.append(f"fstype={fs}")
+    if mp:
+        extra.append(f"mounted on {mp}")
+    warn(
+        f"SATA disk {disk_name} ({name}) is already partitioned or mounted ({', '.join(extra)}). "
+        "Installer should have left both SATA SSDs untouched; scratch phase will format them.",
+        "Installer choices (disks — NVMe only)",
+    )
+
+try:
+    src = subprocess.check_output(["findmnt", "-n", "-o", "SOURCE", "/"], text=True).strip()
+except Exception:
+    src = ""
+if src:
+    try:
+        tree = subprocess.check_output(
+            ["lsblk", "-s", "-n", "-o", "NAME,TYPE,TRAN", src],
+            text=True,
+        )
+    except Exception:
+        tree = ""
+    trans = {line.split()[-1] for line in tree.splitlines() if line.strip()}
+    if "nvme" in trans:
+        ok(f"Root {src} is on NVMe")
+    elif trans:
+        warn(
+            f"Root {src} does not look like NVMe (lsblk: {tree.strip()!r}). OS should be on the 512 GB NVMe only.",
+            "Installer choices (disks — NVMe only)",
+        )
+PY
+}
+
+preflight_nics() {
+  python3 - <<'PY' || true
+import os, pathlib, subprocess
+
+SECTION = "5G USB-C NIC (UniFi UACC-Adapter-RJ45-USBC-5GE)"
+
+def warn(msg, section=SECTION):
+    print(f"WARN|{msg}|{section}", flush=True)
+
+def ok(msg):
+    print(f"OK|{msg}", flush=True)
+
+def info(msg):
+    print(f"INFO|{msg}", flush=True)
+
+def run(cmd):
+    try:
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
+    except Exception as e:
+        return str(e)
+
+lsusb = run(["lsusb"])
+if "0bda:8157" in lsusb.lower():
+    ok("lsusb: Realtek RTL8157 UniFi 5G adapter ID 0bda:8157")
+else:
+    warn(
+        "lsusb did not show 0bda:8157 (UniFi 5G Ethernet Adapter / RTL8157). "
+        "Plug UACC-Adapter-RJ45-USBC-5GE into a USB 3.2 Gen 2 (10 Gbps) port."
+    )
+    for line in lsusb.splitlines():
+        if "realtek" in line.lower() or "8157" in line.lower():
+            info(line.strip())
+
+usb_ifaces = []
+for p in pathlib.Path("/sys/class/net").iterdir():
+    if p.name == "lo":
+        continue
+    dev = p / "device"
+    if not dev.exists():
+        continue
+    target = os.path.realpath(dev)
+    if "usb" in target.lower():
+        usb_ifaces.append(p.name)
+
+default_if = ""
+route = run(["ip", "-4", "route", "show", "default"])
+first = route.splitlines()[0] if route.strip() else ""
+parts = first.split()
+if "dev" in parts:
+    default_if = parts[parts.index("dev") + 1]
+
+if usb_ifaces:
+    ok("USB network interfaces: " + ", ".join(usb_ifaces))
+    if default_if and default_if in usb_ifaces:
+        ok(f"Default route uses USB NIC {default_if}")
+    else:
+        warn(
+            f"Default IPv4 route is {default_if or '(none)'}, not a USB NIC ({', '.join(usb_ifaces)}). "
+            "The UniFi 5G adapter should be the primary LAN path."
+        )
+else:
+    warn(
+        "No USB-attached NIC in /sys/class/net. Plug the UniFi 5G adapter into a 10 Gbps USB-C port."
+    )
+
+check_ifaces = list(usb_ifaces)
+if default_if and default_if not in check_ifaces:
+    check_ifaces.append(default_if)
+
+saw_5g = False
+for iface in check_ifaces:
+    et = run(["ethtool", iface])
+    ei = run(["ethtool", "-i", iface])
+    driver = speed = ""
+    for line in ei.splitlines():
+        if line.lower().startswith("driver:"):
+            driver = line.split(":", 1)[-1].strip()
+            info(f"{iface} driver: {driver}")
+    for line in et.splitlines():
+        if "Speed:" in line:
+            speed = line.split(":", 1)[-1].strip()
+            info(f"{iface} {line.strip()}")
+    if driver == "cdc_ncm":
+        warn(
+            f"{iface} is bound to cdc_ncm, not r8152. Stock Ubuntu 26.04 is kernel 7.0; "
+            "in-tree RTL8157 support is Linux 7.1+. See docs/ubuntu-install.md fallback (Realtek r8152)."
+        )
+    if "5000" in speed.replace(" ", ""):
+        saw_5g = True
+        ok(f"{iface} Ethernet link {speed}")
+    elif speed and iface in usb_ifaces:
+        warn(
+            f"{iface} Ethernet Speed is {speed}, expected 5000Mb/s on a 5G switch/AP "
+            "(or 2500Mb/s/1000Mb/s only if the far end is slower)."
+        )
+
+if usb_ifaces and not saw_5g:
+    warn("UniFi 5G adapter is not reporting a 5000Mb/s Ethernet link.")
+PY
+}
+
 # --- 1. preflight -----------------------------------------------------------
 phase_preflight() {
   header "1. Preflight"
-  local os_id os_ver pkg missing
+  local os_id os_ver pkg missing ufw_status line kind msg section
+  info "Bare-metal Ubuntu 26.04 install (step 0): docs/ubuntu-install.md"
   if [[ ! -f /etc/os-release ]]; then
     phase_fail preflight "/etc/os-release missing"
   fi
@@ -92,16 +328,18 @@ phase_preflight() {
   info "OS: ${PRETTY_NAME:-${os_id} ${os_ver}}"
   if [[ "${os_id}" != "ubuntu" ]]; then
     warn "Expected Ubuntu; continuing anyway (${os_id})"
+    doc_see "Prep / Installer choices"
   fi
   if [[ "${os_ver}" != "26.04" ]]; then
     warn "Target is Ubuntu 26.04; this host reports ${os_ver}"
+    doc_see "Prep: ISO, checksum, USB"
   else
     ok "Ubuntu 26.04"
   fi
 
   missing=()
   for pkg in curl ca-certificates gnupg lsb-release jq python3 awk sed grep iproute2 \
-    util-linux mount nfs-common pciutils usbutils smartmontools; do
+    util-linux mount nfs-common pciutils usbutils smartmontools ethtool mokutil; do
     if dpkg -s "${pkg}" >/dev/null 2>&1; then
       ok "package ${pkg}"
     else
@@ -126,6 +364,9 @@ phase_preflight() {
     warn "ghcr.io not reachable; Recyclarr/Seerr pulls will fail later"
   fi
 
+  preflight_firmware
+  preflight_ssh
+
   info "Block devices:"
   lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,TRAN,MODEL || true
   info "Disk IDs (use these in the scratch phase):"
@@ -137,12 +378,33 @@ phase_preflight() {
       printf '  %s -> %s\n' "${id}" "$(readlink -f "${id}" 2>/dev/null || true)"
     done
   fi
+  while IFS='|' read -r kind msg section; do
+    [[ -z "${kind}" ]] && continue
+    case "${kind}" in
+      OK) ok "${msg}" ;;
+      WARN) warn "${msg}"; doc_see "${section}" ;;
+      INFO) info "${msg}" ;;
+    esac
+  done < <(preflight_disks)
+
   info "NICs:"
   ip -br link || true
   ip -br addr || true
   if command -v lshw >/dev/null 2>&1; then
     lshw -class network -short 2>/dev/null || true
   fi
+  if command -v lsusb >/dev/null 2>&1; then
+    lsusb || true
+  fi
+  while IFS='|' read -r kind msg section; do
+    [[ -z "${kind}" ]] && continue
+    case "${kind}" in
+      OK) ok "${msg}" ;;
+      WARN) warn "${msg}"; doc_see "${section}" ;;
+      INFO) info "${msg}" ;;
+    esac
+  done < <(preflight_nics)
+
   info "GPU:"
   if command -v lspci >/dev/null 2>&1; then
     lspci -nn | grep -iE 'vga|3d|nvidia' || warn "No NVIDIA PCI device visible"
@@ -153,6 +415,15 @@ phase_preflight() {
     ok "NVIDIA device nodes present"
   else
     warn "No /dev/nvidia* yet (expected before the nvidia phase)"
+  fi
+  if command -v ufw >/dev/null 2>&1; then
+    ufw_status="$(ufw status 2>/dev/null | head -n1 || true)"
+    if echo "${ufw_status}" | grep -qi 'Status: active'; then
+      warn "ufw is active on this host. This script does not install, enable, or change ufw or iptables."
+      warn "Firewalling is expected upstream (Ubiquiti). If ufw blocks LAN app ports or Plex 32400, adjust it yourself."
+    else
+      ok "ufw present but not active (unchanged)"
+    fi
   fi
   phase_pass preflight
 }
@@ -255,10 +526,13 @@ phase_docker() {
         curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
         chmod a+r /etc/apt/keyrings/docker.asc
       fi
+      local docker_suite
+      # shellcheck disable=SC1091
+      docker_suite="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")"
       tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
 Types: deb
 URIs: https://download.docker.com/linux/ubuntu
-Suites: $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
+Suites: ${docker_suite}
 Components: stable
 Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/docker.asc
@@ -495,13 +769,41 @@ phase_folders() {
   header "6. Folders and permissions"
   need_root
   load_env
+  info "Match PUID/PGID to the Synology media user. On the NAS run: id <media user>"
+  info "DSM treats UIDs 0-1023 as system accounts (custom permissions ignored)."
+  info "https://kb.synology.com/en-us/DSM/tutorial/UID_GID_reserved_by_Synology"
+  info "Defaults 1026:65536 are only typical first extra user + first local group."
   if ((DRY_RUN)); then
-    info "[dry-run] would create user ${MEDIA_USER} (${PUID}:${PGID}), lowercase movies/tv/usenet tree, chown, scratch sentinels"
+    info "[dry-run] would prompt for PUID/PGID/MEDIA_USER (default ${PUID}:${PGID} ${MEDIA_USER})"
+    info "[dry-run] would create that account, lowercase movies/tv/usenet tree, chown, scratch sentinels"
     phase_pass folders
     return 0
   fi
+  local entered_puid entered_pgid entered_user
+  read_value "PUID from Synology id <user> (numeric UID)" entered_puid "${PUID}"
+  read_value "PGID from Synology id <user> (numeric GID)" entered_pgid "${PGID}"
+  read_value "Linux account name to create/use" entered_user "${MEDIA_USER}"
+  PUID="${entered_puid}"
+  PGID="${entered_pgid}"
+  MEDIA_USER="${entered_user}"
+  MEDIA_GROUP="${MEDIA_GROUP:-media}"
+  if [[ ! "${PUID}" =~ ^[0-9]+$ || ! "${PGID}" =~ ^[0-9]+$ ]]; then
+    die "PUID and PGID must be numeric"
+  fi
+  if ((PUID < 1024)); then
+    die "PUID ${PUID} is in Synology's system range 0-1023. Use a DSM local user (1024-20000)."
+  fi
+  env_set PUID "${PUID}"
+  env_set PGID "${PGID}"
+  env_set MEDIA_USER "${MEDIA_USER}"
+  env_set MEDIA_GROUP "${MEDIA_GROUP}"
   if ! getent group "${MEDIA_GROUP}" >/dev/null; then
-    run groupadd -g "${PGID}" "${MEDIA_GROUP}"
+    if getent group "${PGID}" >/dev/null; then
+      MEDIA_GROUP="$(getent group "${PGID}" | cut -d: -f1)"
+      warn "GID ${PGID} already belongs to group ${MEDIA_GROUP}; using that name"
+    else
+      run groupadd -g "${PGID}" "${MEDIA_GROUP}"
+    fi
   else
     ok "group ${MEDIA_GROUP} exists"
   fi
@@ -551,6 +853,7 @@ phase_folders() {
     run mkdir -p "${d}"
   done
   run cp -n "${ROOT}/templates/recyclarr/recyclarr.yml" "${CONFIG_ROOT}/recyclarr/recyclarr.yml"
+  run cp -n "${ROOT}/templates/recyclarr/recyclarr-hd-only.yml" "${CONFIG_ROOT}/recyclarr/recyclarr-hd-only.yml"
   run cp -n "${ROOT}/templates/recyclarr/settings.yml" "${CONFIG_ROOT}/recyclarr/settings.yml"
   if ((DRY_RUN)); then
     info "[dry-run] chown ${PUID}:${PGID}"

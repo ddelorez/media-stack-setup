@@ -63,7 +63,11 @@ After creating the user, SSH to the NAS (or use **Control Panel > Terminal & SNM
 id media
 ```
 
-Put those numbers in Ubuntu `.env` as `PUID` and `PGID` **before** the folders/containers phases. Defaults in this repo (`1026:65536`) are only a typical first extra user + first local group; **verify**.
+Example output: `uid=1027(media) gid=65536(media) groups=65536(media)`. Those two numbers are what Ubuntu must use.
+
+`sudo ./setup.sh --phase folders` **prompts** for PUID and PGID (defaults `1026:65536` if you press Enter). Type the values from `id <media user>` on the NAS rather than assuming the default. The script writes them to `.env` and creates a matching Linux account. UIDs below 1024 are rejected.
+
+Also grant the same user Read/Write in **Control Panel > Shared Folder > Edit > Permissions** ([Assign Shared Folder Permissions](https://kb.synology.com/en-us/DSM/help/DSM/AdminCenter/file_share_privilege?version=7)).
 
 Also grant the same user Read/Write in **Control Panel > Shared Folder > Edit > Permissions** ([Assign Shared Folder Permissions](https://kb.synology.com/en-us/DSM/help/DSM/AdminCenter/file_share_privilege?version=7)).
 

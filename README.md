@@ -1,6 +1,6 @@
 # Usenet media stack (plain Docker Compose)
 
-LAN-only Usenet stack for a fresh Ubuntu 26.04 server (HP Omen, GTX 1660 Ti, Synology DS1813+ for bulk storage). No torrents, no VPN, no reverse proxy, no public exposure.
+Usenet stack for a fresh Ubuntu 26.04 server (HP Omen, GTX 1660 Ti, Synology DS1813+ for bulk storage). *arrs stay on the LAN; Plex Remote Access is a **manual** router forward (see below). No torrents, no VPN, no reverse proxy.
 
 Apps in one `compose.yaml`: **Plex**, **SABnzbd**, **Prowlarr**, **Sonarr**, **Radarr**, **Bazarr**, **FileFlows**, **Recyclarr**, **Seerr**.
 
@@ -49,13 +49,15 @@ Inside Sonarr/Radarr/SABnzbd:
 
 One `PUID`/`PGID` for every linuxserver-style container, Recyclarr, Seerr, and the files on the share.
 
-Synology treats UIDs **0–1023 as system accounts** (custom permissions ignored). Do not use `1000:1000` against this NAS. Defaults are `1026:65536` (typical extra DSM user + first local group). **Confirm with `id media` on the NAS** and put the real numbers in `.env`. Checklist: [`docs/synology-setup.md`](docs/synology-setup.md).
+Synology treats UIDs **0–1023 as system accounts** (custom permissions ignored). Do not use `1000:1000` against this NAS. Defaults are `1026:65536` (typical extra DSM user + first local group). On the NAS run `id <media user>` and enter those UID/GID values when `setup.sh --phase folders` prompts; it writes `.env` for you. Checklist: [`docs/synology-setup.md`](docs/synology-setup.md).
 
 ## Quick start
 
-On the Synology, finish [`docs/synology-setup.md`](docs/synology-setup.md) first (share, NFS v4 + domain, AUTH_SYS / no mapping, user IDs, LACP).
+**Step 0.** Fresh Ubuntu Server **26.04** on the Omen (NVMe only; leave the SATA SSDs blank): [`docs/ubuntu-install.md`](docs/ubuntu-install.md). That covers ISO checksum, HP BIOS/UEFI and Secure Boot vs NVIDIA, installer choices, first-boot `apt`/SSH, and the 5G USB-C NIC. `setup.sh` does not do those steps.
 
-On the Omen:
+On the Synology, finish [`docs/synology-setup.md`](docs/synology-setup.md) (share, NFS v4 + domain, AUTH_SYS / no mapping, user IDs, LACP).
+
+Then on the Omen:
 
 ```bash
 sudo apt-get update
@@ -73,7 +75,7 @@ sudo ./setup.sh --phase nvidia    # reboot if it tells you to, then run again
 sudo ./setup.sh --phase docker
 sudo ./setup.sh --phase scratch   # type ERASE-SCRATCH-DISKS before mkfs
 sudo ./setup.sh --phase nfs       # NAS IP has no default
-sudo ./setup.sh --phase folders
+sudo ./setup.sh --phase folders   # enter PUID/PGID from NAS `id <user>`
 sudo ./setup.sh --phase secrets   # hidden prompts (read -s); .env mode 600
 sudo ./setup.sh --phase containers
 sudo ./setup.sh --phase summary
@@ -102,9 +104,50 @@ Plex claim tokens expire in about four minutes. Either paste one in the secrets 
 | FileFlows | `http://<host>:19200` |
 | Seerr | `http://<host>:5055` |
 
-Set `LAN_BIND` in `.env` if you need to restrict the bind address. Nothing here is intended to face the internet.
+Published ports stay on `0.0.0.0` so the *arrs, SABnzbd, FileFlows, and Seerr are reachable on the LAN. Plex uses host networking (`32400`). Firewalling is handled **upstream (Ubiquiti)**; this stack does not install or change ufw. If ufw is already active, preflight warns and leaves it alone.
 
 Plex and FileFlows get the GPU (`gpus: all` plus a compose device reservation). Plex Pass is required for hardware transcode.
+
+## 4K library (default Recyclarr profiles)
+
+Default Recyclarr config is TRaSH **4K encodes**, not remux:
+
+- Movies: [UHD Bluray + WEB](https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#uhd-bluray-web) — TRaSH describes this as high-quality UHD **encodes** (Bluray-2160p), typically **20–60 GB** per movie. Remux is a different profile (`Remux + WEB 2160p`); this stack does not enable it.
+- TV: WEB-2160p (WEB-DL / WEBRip 2160p only).
+
+1080p TRaSH profiles (HD Bluray + WEB / WEB-1080p) are synced on the same instances so you can pick them per title. To drop 4K entirely, copy `templates/recyclarr/recyclarr-hd-only.yml` over `config/recyclarr/recyclarr.yml` and restart Recyclarr.
+
+**Storage.** 4K encodes are several times a 1080p WEB file. Plan NAS space around tens of GB per movie, not a few GB. The DS1813+ 2x1G bond still caps **one** NFS copy at about 1 Gbps.
+
+**Direct Play first.** Point 4K/HDR clients at a player and display that can Direct Play HEVC + HDR (or Dolby Vision with HDR10 fallback). That avoids a transcode.
+
+**If Plex must transcode 4K/HDR** (phone, browser, SDR TV):
+
+- Hardware transcode on Linux uses **NVDEC** (decode) and **NVENC** (encode) when “Use hardware acceleration when available” is on. Plex documents NVIDIA on Linux from driver **450.66+** (PMS 1.20.2+) and notes GeForce cards can cap concurrent NVENC sessions. Source: [Using Hardware-Accelerated Streaming](https://support.plex.tv/articles/115002178853-using-hardware-accelerated-streaming/) (last modified 27 Oct 2026).
+- **HDR → SDR tone mapping** on Linux + NVIDIA is a Plex Pass feature. Plex requires PMS **v1.29.2+** and NVIDIA driver **470.141.03+**. It covers HDR10 and HDR10-compatible formats (including HDR10+ and DoVi with fallback). Source: [HDR to SDR Tone Mapping](https://support.plex.tv/articles/hdr-to-sdr-tone-mapping/) (last modified 22 Aug 2024).
+- A GTX **1660 Ti** (Turing) meets those driver/GPU bars for NVDEC/NVENC and for Plex’s documented Linux NVIDIA tone mapping. Prefer Direct Play anyway: 4K HDR transcodes are still heavy, burn-in subtitles add CPU, and GeForce session limits apply.
+
+## Plex Remote Access (manual)
+
+This is not automated. Dave’s pattern is a **manual port forward on the upstream router** plus Plex Remote Access with a **manually specified public port**. Plex’s own write-up:
+
+- Overview: [Remote Streaming (Setting Up Remote Access)](https://support.plex.tv/articles/200289506-remote-access/)
+- Manual forward and Plex UI: [Troubleshooting Remote Access](https://support.plex.tv/articles/200931138-troubleshooting-remote-access/)
+
+On the router (Ubiquiti), give the Omen a **DHCP reservation or static LAN IP**, then forward an external TCP port of your choice to **that LAN IP, internal port 32400**. Plex: the LAN/internal port must always be 32400; the WAN/external port can be 32400 or another available port (they often suggest 20000–50000).
+
+Then in Plex Web App ([Troubleshooting Remote Access](https://support.plex.tv/articles/200931138-troubleshooting-remote-access/)):
+
+1. Sign in on the server under **Settings > Server > General**.
+2. Go to **Settings > Server > Remote Access**.
+3. If needed, use the **Show Advanced** button.
+4. Enable the **Manually specify public port** checkbox.
+5. Enter the WAN/external port from the router forward.
+6. Use the **Retry** or **Apply** button.
+
+Plex: if you forward a port in the router, you **must** enable **Manually specify public port**, or the server keeps trying automatic mapping and will almost certainly fail. If Remote Access is disabled, [the Remote Access article](https://support.plex.tv/articles/200289506-remote-access/) says to use the **Enable Remote Access** button first, then the manual public port if you already forwarded.
+
+Remote *playback* (not just browsing) still needs Plex Pass or Remote Watch Pass as Plex documents on that same page.
 
 ## What the containers phase wires automatically
 
@@ -112,12 +155,12 @@ Plex and FileFlows get the GPU (`gpus: all` plus a compose device reservation). 
 - Sonarr/Radarr root folders and SABnzbd as download client
 - Prowlarr applications → Sonarr and Radarr (full sync). **Indexers are manual** (your API keys)
 - Bazarr → Sonarr and Radarr
-- Recyclarr `secrets.yml` from the *arr API keys (HD Bluray+WEB / WEB-1080p templates)
+- Recyclarr `secrets.yml` from the *arr API keys (UHD Bluray+WEB / WEB-2160p, plus HD profiles)
 - Seerr → Sonarr/Radarr **if** Seerr already has an API key (usually after the wizard)
 
 ## Manual leftover
 
-- Plex claim, libraries, transcode dir `/transcode`, NVENC checkbox
+- Plex claim, libraries, transcode dir `/transcode`, NVENC checkbox, Remote Access (see above)
 - Prowlarr indexers
 - Seerr wizard (admin user + Plex sign-in)
 - FileFlows libraries/flows (and a FileFlows license if you want logins/API)
@@ -154,6 +197,7 @@ Configs live in `./config/` on the NVMe. Media on the NAS is untouched.
 
 ## Docs
 
+- [`docs/ubuntu-install.md`](docs/ubuntu-install.md) — step 0: Ubuntu 26.04 on the Omen (ISO, BIOS, installer, 5G NIC)
 - [`docs/synology-setup.md`](docs/synology-setup.md) — DSM 7.1 NFS, user IDs, LACP (with KB URLs)
-- [`docs/network.md`](docs/network.md) — 5G NIC and 2x1G bond limits
+- [`docs/network.md`](docs/network.md) — 5G NIC and 2x1G bond limits; Plex Remote Access
 - [`docs/images.md`](docs/images.md) — image tag provenance

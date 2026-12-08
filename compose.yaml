@@ -187,7 +187,7 @@ services:
       start_period: 90s
 
   fileflows:
-    image: revenz/fileflows:26.11
+    image: revenz/fileflows:26.10
     container_name: fileflows
     restart: *default-restart
     logging: *default-logging
