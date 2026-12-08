@@ -319,6 +319,9 @@ ${C_BOLD}Manual steps remaining${C_RESET}
     - Add libraries: Movies -> /data/movies , TV -> /data/tv
     - Settings -> Transcoder: set transcode directory to /transcode
     - Enable hardware acceleration (NVIDIA NVENC). Plex Pass is required.
+    - Remote Access is not automated: Ubiquiti port-forward to 32400, then
+      Settings > Server > Remote Access → Manually specify public port
+      (see README / docs/network.md).
 
   Prowlarr
     - Add Usenet indexers (API keys are yours; not stored in this repo).

@@ -1,6 +1,6 @@
-# Network notes (5G NIC and LACP)
+# Network notes (5G NIC, LACP, Plex remote)
 
-This stack is **LAN only**. No tunnels, reverse proxies, or published internet ports are configured.
+*arr, SABnzbd, FileFlows, and Seerr are LAN-only (`0.0.0.0` published ports). There is no reverse proxy in this stack. Plex Remote Access is a **manual** router port forward plus Plex settings (below). Firewalling is expected on the **Ubiquiti** gear, not on the Omen.
 
 ## Omen: 5G USB-C NIC
 
@@ -35,16 +35,31 @@ The Omen’s 5G NIC does not change that single-flow ceiling toward the DS1813+.
 
 For NFS, the mount uses `vers=4.0` (the DS1813+ maximum), `rsize`/`wsize` 1 MiB, `hard`, and `_netdev`. See `docs/synology-setup.md`.
 
-## Firewall (ufw and Docker)
+## Plex Remote Access (manual)
 
-`sudo ./setup.sh --phase firewall` prompts for a LAN CIDR. It:
+Do not automate this. Match Dave’s own server: a **custom external port** on the upstream router, forwarded to **32400** on the Plex host, then Plex Remote Access with that public port entered by hand.
 
-1. Allows that subnet to SSH **before** enabling ufw, and refuses to enable if that rule is missing (also keeps the current SSH client if it sits outside the CIDR).
-2. Allows that subnet to the app TCP ports: 32400, 8080, 9696, 8989, 7878, 6767, 19200, 5055.
-3. Installs a oneshot unit that fills Docker’s **DOCKER-USER** chain: established flows, RETURN for the LAN CIDR, DROP otherwise.
+Plex documents this in:
 
-**Why DOCKER-USER exists.** Docker publishes container ports with DNAT in the `nat` table. That traffic never hits ufw’s `INPUT`/`OUTPUT` rules. Docker’s own docs: [Packet filtering and firewalls](https://docs.docker.com/engine/network/packet-filtering-firewalls/) (“Docker and ufw”) and [Docker with iptables](https://docs.docker.com/engine/network/firewall-iptables/) (`DOCKER-USER` is the place for user policy; example: allow only a subnet).
+- [Remote Streaming (Setting Up Remote Access)](https://support.plex.tv/articles/200289506-remote-access/) — **Settings > Server > Remote Access** in Plex Web App; forward an external port of your choice to internal **32400**; if you already forwarded, enable **Manually specify public port**, enter that external port, then **Retry**.
+- [Troubleshooting Remote Access](https://support.plex.tv/articles/200931138-troubleshooting-remote-access/) — static LAN IP / DHCP reservation, WAN port (any valid, often 20000–50000) → LAN **32400/tcp**, then the Plex UI steps.
 
-Plex uses `network_mode: host`, so 32400 **does** go through ufw INPUT. FileFlows, Seerr, and the *arrs are published on `0.0.0.0` and need DOCKER-USER.
+### Router
 
-`--dry-run` prints this phase without enabling ufw. Re-run `--phase firewall` is idempotent (old `media-stack` iptables comments are removed first).
+1. Give the Omen a **DHCP reservation** (Plex: “generally the more elegant solution”) or a static address on the host so the forward does not break when DHCP changes. ([Troubleshooting Remote Access](https://support.plex.tv/articles/200931138-troubleshooting-remote-access/))
+2. On Ubiquiti, forward **WAN/external TCP port** (your choice) to the Omen’s LAN IP, **LAN/internal port 32400**. Plex: internal must always be 32400.
+
+### Plex Web App
+
+From [Troubleshooting Remote Access](https://support.plex.tv/articles/200931138-troubleshooting-remote-access/):
+
+1. Open Plex Web App and make sure you’re signed in to your Plex account on the server under **Settings > Server > General**.
+2. Go to **Settings > Server > Remote Access**.
+3. If needed, toggle the **Show Advanced** button.
+4. Enable the **Manually specify public port** checkbox.
+5. Enter the WAN/External Port from the router into the box.
+6. Use the **Retry** or **Apply** button.
+
+Plex: if you do not enable **Manually specify public port**, the server will not use the specified port. The overview article also notes that if Remote Access is disabled, use **Enable Remote Access** first. ([Remote Access](https://support.plex.tv/articles/200289506-remote-access/))
+
+This stack does not configure ufw. If preflight reports ufw active, leave policy to you and to Ubiquiti.

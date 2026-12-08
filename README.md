@@ -1,6 +1,6 @@
 # Usenet media stack (plain Docker Compose)
 
-LAN-only Usenet stack for a fresh Ubuntu 26.04 server (HP Omen, GTX 1660 Ti, Synology DS1813+ for bulk storage). No torrents, no VPN, no reverse proxy, no public exposure.
+Usenet stack for a fresh Ubuntu 26.04 server (HP Omen, GTX 1660 Ti, Synology DS1813+ for bulk storage). *arrs stay on the LAN; Plex Remote Access is a **manual** router forward (see below). No torrents, no VPN, no reverse proxy.
 
 Apps in one `compose.yaml`: **Plex**, **SABnzbd**, **Prowlarr**, **Sonarr**, **Radarr**, **Bazarr**, **FileFlows**, **Recyclarr**, **Seerr**.
 
@@ -71,7 +71,6 @@ The script is interactive. Each phase prints a pass/fail check, then offers the 
 sudo ./setup.sh --phase preflight
 sudo ./setup.sh --phase nvidia    # reboot if it tells you to, then run again
 sudo ./setup.sh --phase docker
-sudo ./setup.sh --phase firewall  # LAN CIDR; will not enable ufw without an SSH allow rule
 sudo ./setup.sh --phase scratch   # type ERASE-SCRATCH-DISKS before mkfs
 sudo ./setup.sh --phase nfs       # NAS IP has no default
 sudo ./setup.sh --phase folders   # enter PUID/PGID from NAS `id <user>`
@@ -103,7 +102,7 @@ Plex claim tokens expire in about four minutes. Either paste one in the secrets 
 | FileFlows | `http://<host>:19200` |
 | Seerr | `http://<host>:5055` |
 
-Published ports stay on `0.0.0.0`. **ufw alone does not filter Docker-published ports** (Docker DNAT runs before ufw INPUT). The firewall phase allows the LAN CIDR in ufw for SSH and the app ports (Plex uses host networking, so INPUT applies), and installs `DOCKER-USER` rules so published container ports are only reachable from that subnet. See [`docs/network.md`](docs/network.md).
+Published ports stay on `0.0.0.0` so the *arrs, SABnzbd, FileFlows, and Seerr are reachable on the LAN. Plex uses host networking (`32400`). Firewalling is handled **upstream (Ubiquiti)**; this stack does not install or change ufw. If ufw is already active, preflight warns and leaves it alone.
 
 Plex and FileFlows get the GPU (`gpus: all` plus a compose device reservation). Plex Pass is required for hardware transcode.
 
@@ -126,6 +125,28 @@ Default Recyclarr config is TRaSH **4K encodes**, not remux:
 - **HDR → SDR tone mapping** on Linux + NVIDIA is a Plex Pass feature. Plex requires PMS **v1.29.2+** and NVIDIA driver **470.141.03+**. It covers HDR10 and HDR10-compatible formats (including HDR10+ and DoVi with fallback). Source: [HDR to SDR Tone Mapping](https://support.plex.tv/articles/hdr-to-sdr-tone-mapping/) (last modified 22 Aug 2024).
 - A GTX **1660 Ti** (Turing) meets those driver/GPU bars for NVDEC/NVENC and for Plex’s documented Linux NVIDIA tone mapping. Prefer Direct Play anyway: 4K HDR transcodes are still heavy, burn-in subtitles add CPU, and GeForce session limits apply.
 
+## Plex Remote Access (manual)
+
+This is not automated. Dave’s pattern is a **manual port forward on the upstream router** plus Plex Remote Access with a **manually specified public port**. Plex’s own write-up:
+
+- Overview: [Remote Streaming (Setting Up Remote Access)](https://support.plex.tv/articles/200289506-remote-access/)
+- Manual forward and Plex UI: [Troubleshooting Remote Access](https://support.plex.tv/articles/200931138-troubleshooting-remote-access/)
+
+On the router (Ubiquiti), give the Omen a **DHCP reservation or static LAN IP**, then forward an external TCP port of your choice to **that LAN IP, internal port 32400**. Plex: the LAN/internal port must always be 32400; the WAN/external port can be 32400 or another available port (they often suggest 20000–50000).
+
+Then in Plex Web App ([Troubleshooting Remote Access](https://support.plex.tv/articles/200931138-troubleshooting-remote-access/)):
+
+1. Sign in on the server under **Settings > Server > General**.
+2. Go to **Settings > Server > Remote Access**.
+3. If needed, use the **Show Advanced** button.
+4. Enable the **Manually specify public port** checkbox.
+5. Enter the WAN/external port from the router forward.
+6. Use the **Retry** or **Apply** button.
+
+Plex: if you forward a port in the router, you **must** enable **Manually specify public port**, or the server keeps trying automatic mapping and will almost certainly fail. If Remote Access is disabled, [the Remote Access article](https://support.plex.tv/articles/200289506-remote-access/) says to use the **Enable Remote Access** button first, then the manual public port if you already forwarded.
+
+Remote *playback* (not just browsing) still needs Plex Pass or Remote Watch Pass as Plex documents on that same page.
+
 ## What the containers phase wires automatically
 
 - SABnzbd complete/incomplete paths; Usenet server if you entered it
@@ -137,7 +158,7 @@ Default Recyclarr config is TRaSH **4K encodes**, not remux:
 
 ## Manual leftover
 
-- Plex claim, libraries, transcode dir `/transcode`, NVENC checkbox
+- Plex claim, libraries, transcode dir `/transcode`, NVENC checkbox, Remote Access (see above)
 - Prowlarr indexers
 - Seerr wizard (admin user + Plex sign-in)
 - FileFlows libraries/flows (and a FileFlows license if you want logins/API)
@@ -154,7 +175,6 @@ sudo ./setup.sh --phase <name>
 | Symptom | What to do |
 |---|---|
 | NVIDIA phase asks for reboot | Reboot, then `--phase nvidia` again (needs a working `nvidia-smi`, then a GPU test container) |
-| Locked out after firewall | From a console: `sudo ufw disable`. The phase refuses to enable ufw unless SSH from the LAN CIDR is already allowed. |
 | Scratch format aborted | Safe. Nothing is wiped until you type `ERASE-SCRATCH-DISKS` |
 | Boot disk filling | Scratch vanished. Check `findmnt /mnt/scratch-*`, `lsblk`, and that fstab has **no** `nofail` on those lines. Docker should refuse to start without the mounts |
 | NFS permission denied / nobody:nogroup | NFSv4 domain mismatch or UID not in DSM 1024–20000. Match `idmapd` Domain to DSM Advanced Settings; match `PUID`/`PGID` to `id media` on the NAS |
