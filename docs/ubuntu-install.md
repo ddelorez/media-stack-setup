@@ -33,7 +33,7 @@ The GTX 1660 Ti needs the NVIDIA kernel module. Two supported approaches:
 
 | Choice | What it means | What `--phase nvidia` does |
 |---|---|---|
-| **Keep Secure Boot on** (HP default on Windows 11 machines) | Firmware only loads signed bootloaders. Ubuntu’s `ubuntu-drivers` tool **by default only installs pre-built, signed drivers** that work with Secure Boot. | The script runs `ubuntu-drivers autoinstall` (same tool as `ubuntu-drivers install` in current Ubuntu docs). Prefer this. |
+| **Keep Secure Boot on** (HP default on Windows 11 machines) | Firmware only loads signed bootloaders. Ubuntu’s `ubuntu-drivers` tool **by default only installs pre-built, signed drivers** that work with Secure Boot. | The script runs `ubuntu-drivers install` (Ubuntu 26.04 removed the old `autoinstall` alias). Prefer this. |
 | **Turn Secure Boot off** | Unsigned modules can load. You lose the firmware check HP describes as blocking untrusted boot media. | The same NVIDIA phase still runs. DKMS-built modules can load without a MOK. |
 
 Ubuntu: installing NVIDIA from outside Ubuntu packages can **break Secure Boot**. Use Ubuntu packages, not an NVIDIA `.run` file. Source: [NVIDIA drivers installation](https://ubuntu.com/server/docs/how-to/graphics/install-nvidia-drivers/).
@@ -286,7 +286,7 @@ Clone this repo and run `sudo ./setup.sh` (see the README). Prefer not to pre-in
 | Already done / stays manual | `setup.sh` does this |
 |---|---|
 | Ubuntu 26.04 on the NVMe, UEFI, SSH, apt upgrade, hostname/timezone, unattended-upgrades | **preflight** — OS, packages, disks, NICs, GPU, SSH, ufw warning only |
-| Secure Boot choice / optional MOK enroll at next reboot | **nvidia** — `ubuntu-drivers autoinstall`, NVIDIA Container Toolkit ([toolkit install](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)), GPU test container. **`nvidia-smi` usually does not work until you reboot.** The script treats that as a planned pause (not a crash): reboot, complete a blue **Enroll MOK** screen if Secure Boot shows one, then run the exact `sudo ./setup.sh --phase nvidia` command it prints. If you already rebooted and `nvidia-smi` still fails, it prints Secure Boot / MOK next steps instead of asking for another blind reboot. |
+| Secure Boot choice / optional MOK enroll at next reboot | **nvidia** — `ubuntu-drivers install`, NVIDIA Container Toolkit ([toolkit install](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)), GPU test container. **`nvidia-smi` usually does not work until you reboot.** The script treats that as a planned pause (not a crash): reboot, complete a blue **Enroll MOK** screen if Secure Boot shows one, then run the exact `sudo ./setup.sh --phase nvidia` command it prints. If you already rebooted and `nvidia-smi` still fails, it prints Secure Boot / MOK next steps instead of asking for another blind reboot. |
 | Optional: Docker Engine already installed (not the snap); user already in `docker` group | **docker** — skip reinstall if Engine + Compose work; still enable the service, `nvidia-ctk`, hello-world; skip `usermod` if the user is already in `docker` |
 | Leave SATA blank, **or** SSDs already formatted | **scratch** — reuse existing filesystems (default) or format after `ERASE-SCRATCH-DISKS`; fstab **by UUID without** `nofail`; Docker drop-in |
 | Synology NFS share + IDs ([`synology-setup.md`](synology-setup.md)) | **nfs** then **folders** (prompts for NAS `PUID`/`PGID`) |
