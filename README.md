@@ -71,7 +71,7 @@ The script is interactive. Each phase prints a pass/fail check, then offers the 
 
 ```bash
 sudo ./setup.sh --phase preflight
-sudo ./setup.sh --phase nvidia    # reboot if it tells you to, then run again
+sudo ./setup.sh --phase nvidia    # if it asks you to reboot, that is normal — then run this same line again
 sudo ./setup.sh --phase docker    # skips reinstall if Engine + Compose already work
 sudo ./setup.sh --phase scratch   # reuse existing FS, or type ERASE-SCRATCH-DISKS to mkfs
 sudo ./setup.sh --phase nfs       # NAS IP has no default
