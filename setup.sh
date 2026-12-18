@@ -614,7 +614,7 @@ phase_nvidia() {
   need_root
   ensure_base_packages 0
   if ((DRY_RUN)); then
-    info "[dry-run] would install linux-headers, ubuntu-drivers autoinstall, nvidia-container-toolkit,"
+    info "[dry-run] would install linux-headers, ubuntu-drivers install, nvidia-container-toolkit,"
     info "[dry-run] nvidia-ctk runtime configure --runtime=docker, then docker run --rm --gpus all ${NVIDIA_TEST_IMAGE} nvidia-smi"
     info "[dry-run] would pause with a reboot/MOK explanation if nvidia-smi was not live yet"
     phase_pass nvidia
@@ -636,9 +636,13 @@ phase_nvidia() {
   else
     if ! nvidia_driver_packages_present; then
       info "Installing the Ubuntu-recommended NVIDIA driver (GTX 1660 Ti / Turing: proprietary or -open both work)"
+      # 26.04 removed the deprecated 'autoinstall' alias. 'install' is the
+      # supported subcommand on 24.04 and 26.04 (not --gpgpu: that picks -server
+      # compute packages). Headless servers without alsa-utils may log a
+      # harmless 'aplay: command not found' while probing hardware.
       ubuntu-drivers list || true
-      if ! ubuntu-drivers autoinstall; then
-        die "ubuntu-drivers autoinstall failed. See the apt messages above, then re-run: $(next_phase_command nvidia)"
+      if ! ubuntu-drivers install; then
+        die "ubuntu-drivers install failed. See the apt messages above, then re-run: $(next_phase_command nvidia)"
       fi
       just_installed=1
       nvidia_write_reboot_mark
