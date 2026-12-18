@@ -339,7 +339,7 @@ phase_preflight() {
   fi
 
   missing=()
-  for pkg in curl ca-certificates gnupg lsb-release jq python3 awk sed grep iproute2 \
+  for pkg in curl ca-certificates gnupg lsb-release jq python3 sed grep iproute2 \
     util-linux mount nfs-common pciutils usbutils smartmontools ethtool mokutil; do
     if dpkg -s "${pkg}" >/dev/null 2>&1; then
       ok "package ${pkg}"
@@ -347,6 +347,12 @@ phase_preflight() {
       missing+=("${pkg}")
     fi
   done
+  # awk is virtual (provided by mawk/gawk); dpkg -s awk fails even when awk exists.
+  if command -v awk >/dev/null 2>&1; then
+    ok "command awk"
+  else
+    missing+=("gawk")
+  fi
   if ((${#missing[@]})); then
     info "Installing missing packages: ${missing[*]}"
     need_root
