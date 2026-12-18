@@ -53,7 +53,7 @@ Synology treats UIDs **0–1023 as system accounts** (custom permissions ignored
 
 ## Quick start
 
-**Step 0.** Fresh Ubuntu Server **26.04** on the Omen (NVMe only; leave the SATA SSDs blank): [`docs/ubuntu-install.md`](docs/ubuntu-install.md). That covers ISO checksum, HP BIOS/UEFI and Secure Boot vs NVIDIA, installer choices, first-boot `apt`/SSH, and the 5G USB-C NIC. `setup.sh` does not do those steps.
+**Step 0.** Fresh Ubuntu Server **26.04** on the Omen (NVMe only; leave the SATA SSDs blank unless you already formatted them): [`docs/ubuntu-install.md`](docs/ubuntu-install.md). That covers ISO checksum, HP BIOS/UEFI and Secure Boot vs NVIDIA, installer choices, first-boot `apt`/SSH, and the 5G USB-C NIC. `setup.sh` does not do those steps. If Docker Engine is already installed, the user is already in the `docker` group, or the SATA SSDs already have a filesystem, the matching phases detect that and reuse it instead of wiping or reinstalling.
 
 On the Synology, finish [`docs/synology-setup.md`](docs/synology-setup.md) (share, NFS v4 + domain, AUTH_SYS / no mapping, user IDs, LACP).
 
@@ -72,8 +72,8 @@ The script is interactive. Each phase prints a pass/fail check, then offers the 
 ```bash
 sudo ./setup.sh --phase preflight
 sudo ./setup.sh --phase nvidia    # reboot if it tells you to, then run again
-sudo ./setup.sh --phase docker
-sudo ./setup.sh --phase scratch   # type ERASE-SCRATCH-DISKS before mkfs
+sudo ./setup.sh --phase docker    # skips reinstall if Engine + Compose already work
+sudo ./setup.sh --phase scratch   # reuse existing FS, or type ERASE-SCRATCH-DISKS to mkfs
 sudo ./setup.sh --phase nfs       # NAS IP has no default
 sudo ./setup.sh --phase folders   # enter PUID/PGID from NAS `id <user>`
 sudo ./setup.sh --phase secrets   # hidden prompts (read -s); .env mode 600
@@ -177,7 +177,8 @@ sudo ./setup.sh --phase <name>
 | Symptom | What to do |
 |---|---|
 | NVIDIA phase asks for reboot | Reboot, then `--phase nvidia` again (needs a working `nvidia-smi`, then a GPU test container) |
-| Scratch format aborted | Safe. Nothing is wiped until you type `ERASE-SCRATCH-DISKS` |
+| Scratch format aborted | Safe. Nothing is wiped until you type `ERASE-SCRATCH-DISKS`. Existing filesystems can be reused (default) |
+| Docker already installed / user already in `docker` group | Phase skips reinstall and `usermod` if they already apply. Snap Docker is refused (bind mounts + GPU) |
 | Boot disk filling | Scratch vanished. Check `findmnt /mnt/scratch-*`, `lsblk`, and that fstab has **no** `nofail` on those lines. Docker should refuse to start without the mounts |
 | NFS permission denied / nobody:nogroup | NFSv4 domain mismatch or UID not in DSM 1024–20000. Match `idmapd` Domain to DSM Advanced Settings; match `PUID`/`PGID` to `id media` on the NAS |
 | *arr copies instead of hardlinking | Complete dir and library are not the same mount. Keep a **single** `/data` bind. Confirm `ln` works on `/mnt/media` (`--phase nfs` tests this) |
