@@ -46,7 +46,7 @@ HP Secure Boot toggle, when present: desktop-style **Security → Secure Boot Co
 
 ### SATA mode (AHCI)
 
-The two 500 GB SSDs are **plain SATA**, not RAID. If the firmware offers **Storage Options** / **SATA** / **SATA emulation**, set it to **AHCI**, not RAID/Intel RST. HP’s generic desktop BIOS lists **Storage → Storage Options**: “Change from SATA emulation to AHCI.” Omen models that use **UEFI HII Configuration** may instead talk about Intel Rapid Storage / RAID — **do not** build a RAID of those two SSDs; the setup script formats them as two independent ext4 disks. If you cannot find a SATA-mode item, leave defaults and confirm in Linux with `lsblk -d -o NAME,TRAN,MODEL` (`sata` on both scratch disks).
+The two 500 GB SSDs are **plain SATA**, not RAID. If the firmware offers **Storage Options** / **SATA** / **SATA emulation**, set it to **AHCI**, not RAID/Intel RST. HP’s generic desktop BIOS lists **Storage → Storage Options**: “Change from SATA emulation to AHCI.” Omen models that use **UEFI HII Configuration** may instead talk about Intel Rapid Storage / RAID — **do not** build a RAID of those two SSDs; the setup script treats them as two independent ext4 disks (format or reuse). If you cannot find a SATA-mode item, leave defaults and confirm in Linux with `lsblk -d -o NAME,TRAN,MODEL` (`sata` on both scratch disks).
 
 ### Power-on after power loss
 
@@ -74,7 +74,7 @@ Do not create a bond of 5G + onboard 1G. Leave proxy empty unless you need one. 
 
 ### Disks — NVMe only
 
-On **Guided storage configuration**, select **Use an entire disk**, and choose **only the ~512 GB NVMe**. That **replaces any partitions or data already there**. Leave both SATA SSDs **untouched**. `setup.sh --phase scratch` will `wipefs`/`mkfs.ext4` them after you type `ERASE-SCRATCH-DISKS`.
+On **Guided storage configuration**, select **Use an entire disk**, and choose **only the ~512 GB NVMe**. That **replaces any partitions or data already there**. Leave both SATA SSDs **untouched** if you can. `setup.sh --phase scratch` formats them as independent ext4 disks after you type `ERASE-SCRATCH-DISKS`. If they already have a filesystem (whole-disk or a partition, mounted or not, in `/etc/fstab` or not), the scratch phase **offers to keep it** (default; `--yes` also reuses) and only writes mount points, UUID fstab lines (no `nofail`), permissions, and sentinels.
 
 **LVM:** Subiquity’s default layout on a single disk is **LVM**. Keep LVM (easy resize). Do **not** encrypt with LUKS on a headless box (Ubuntu: LUKS asks for a passphrase **every boot**).
 
@@ -101,7 +101,7 @@ Sources: [Screen-by-screen — SSH](https://canonical-subiquity.readthedocs-host
 
 ### Featured snaps
 
-**Featured Server Snaps**: leave them **unticked**, then **Done**. Do **not** install the Docker snap. `--phase docker` installs Docker Engine from [Docker’s apt repository](https://docs.docker.com/engine/install/ubuntu/) (lists Ubuntu 26.04 Resolute).
+**Featured Server Snaps**: leave them **unticked**, then **Done**. Do **not** install the Docker snap. `--phase docker` installs Docker Engine from [Docker’s apt repository](https://docs.docker.com/engine/install/ubuntu/) (lists Ubuntu 26.04 Resolute). If Engine + the Compose plugin are already installed and working, that phase skips the reinstall but still enables the service, wires NVIDIA Container Toolkit if `nvidia-ctk` is present, and ensures the invoking user is in the `docker` group. Snap Docker is detected and refused: it breaks this stack’s bind mounts and GPU passthrough.
 
 If a “type of installation” / third-party drivers screen appears, keep the default **Ubuntu Server** (not minimized) and **do not** install NVIDIA there.
 
@@ -281,14 +281,14 @@ sudo ethtool unifi5g
 
 ## 6. Hand-off: script vs still-manual
 
-Clone this repo and run `sudo ./setup.sh` (see the README). **Do not** pre-install Docker, NVIDIA, or format the SATA disks.
+Clone this repo and run `sudo ./setup.sh` (see the README). Prefer not to pre-install Docker (especially not the snap), NVIDIA, or format the SATA disks — but the script is safe if you already did the last two: it reuses an existing Docker Engine/Compose install and existing scratch filesystems unless you opt to format.
 
 | Already done / stays manual | `setup.sh` does this |
 |---|---|
 | Ubuntu 26.04 on the NVMe, UEFI, SSH, apt upgrade, hostname/timezone, unattended-upgrades | **preflight** — OS, packages, disks, NICs, GPU, SSH, ufw warning only |
 | Secure Boot choice / optional MOK enroll at next reboot | **nvidia** — `ubuntu-drivers autoinstall`, NVIDIA Container Toolkit ([toolkit install](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)), GPU test container. Reboot if `nvidia-smi` is not live yet, then re-run the phase. |
-| — | **docker** — Docker Engine + Compose plugin from Docker’s apt repo, not the snap |
-| Leave SATA blank | **scratch** — format the two SSDs, fstab **without** `nofail`, Docker drop-in |
+| Optional: Docker Engine already installed (not the snap); user already in `docker` group | **docker** — skip reinstall if Engine + Compose work; still enable the service, `nvidia-ctk`, hello-world; skip `usermod` if the user is already in `docker` |
+| Leave SATA blank, **or** SSDs already formatted | **scratch** — reuse existing filesystems (default) or format after `ERASE-SCRATCH-DISKS`; fstab **by UUID without** `nofail`; Docker drop-in |
 | Synology NFS share + IDs ([`synology-setup.md`](synology-setup.md)) | **nfs** then **folders** (prompts for NAS `PUID`/`PGID`) |
 | Ubiquiti firewall, DHCP reservation, Plex port-forward | **secrets** / **containers** / **summary** — compose stack, API wiring |
 | Plex claim, libraries, NVENC, Remote Access UI; Prowlarr indexers; Seerr wizard; FileFlows flows | Still manual (README) |

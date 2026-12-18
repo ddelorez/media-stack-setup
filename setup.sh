@@ -23,7 +23,8 @@ Usage:
   sudo ./setup.sh --phase NAME    Run one phase
   sudo ./setup.sh --dry-run       Print actions; do not change the system
   sudo ./setup.sh --yes           Skip "continue to next phase" prompts
-                                  (never skips the scratch-disk erase phrase)
+                                  (never skips the scratch-disk erase phrase;
+                                   existing scratch filesystems are reused)
 
 Phases:
   preflight  nvidia  docker  scratch  nfs  folders  secrets  containers  summary
@@ -161,7 +162,7 @@ for d in data:
 
 if not sata_disks:
     warn(
-        "No SATA disks visible. Scratch phase expects two ~500 GB SATA SSDs left unformatted.",
+        "No SATA disks visible. Scratch phase expects two ~500 GB SATA SSDs (blank or already formatted).",
         "Installer choices (disks — NVMe only)",
     )
 else:
@@ -185,7 +186,7 @@ for disk_name, name, fs, mp in issues:
         extra.append(f"mounted on {mp}")
     warn(
         f"SATA disk {disk_name} ({name}) is already partitioned or mounted ({', '.join(extra)}). "
-        "Installer should have left both SATA SSDs untouched; scratch phase will format them.",
+        "Scratch phase can reuse an existing filesystem (default) or reformat after ERASE-SCRATCH-DISKS.",
         "Installer choices (disks — NVMe only)",
     )
 
@@ -355,6 +356,8 @@ phase_preflight() {
 
   if curl -fsS --max-time 10 https://download.docker.com/linux/ubuntu/gpg >/dev/null; then
     ok "Internet: Docker apt repo reachable"
+  elif docker_engine_present && docker_compose_present; then
+    warn "Cannot reach https://download.docker.com; Docker Engine is already installed, continuing"
   else
     phase_fail preflight "Cannot reach https://download.docker.com (needed for Docker Engine)"
   fi
@@ -502,34 +505,29 @@ phase_nvidia() {
 }
 
 # --- 3. docker --------------------------------------------------------------
-phase_docker() {
-  header "3. Docker Engine + Compose plugin"
-  need_root
+docker_warn_snap() {
+  warn "Snap-packaged Docker is present ($(docker_bin_path || echo 'snap package docker'))."
+  warn "Snap Docker uses a private mount namespace: host bind mounts (scratch, NFS, ./config) often fail or write to the wrong place."
+  warn "NVIDIA Container Toolkit / GPU passthrough (--gpus / nvidia runtime) is not supported with snap Docker."
+  warn "Uninstall it (sudo snap remove docker) and use Docker Engine from https://download.docker.com/linux/ubuntu"
+}
+
+docker_ensure_apt_repo() {
+  run apt-get update -y
+  run apt-get install -y ca-certificates curl
+  run install -m 0755 -d /etc/apt/keyrings
   if ((DRY_RUN)); then
-    info "[dry-run] would add Docker's apt repo and install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
-    info "[dry-run] docker run --rm hello-world; docker compose version"
-    phase_pass docker
+    info "[dry-run] add Docker apt repo at /etc/apt/sources.list.d/docker.sources"
     return 0
   fi
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    ok "Docker already installed: $(docker --version)"
-    ok "Compose: $(docker compose version)"
-  else
-    info "Installing Docker from https://download.docker.com/linux/ubuntu (official docs)"
-    run apt-get update -y
-    run apt-get install -y ca-certificates curl
-    run install -m 0755 -d /etc/apt/keyrings
-    if ((DRY_RUN)); then
-      info "[dry-run] add Docker apt repo and install docker-ce"
-    else
-      if [[ ! -f /etc/apt/keyrings/docker.asc ]]; then
-        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-        chmod a+r /etc/apt/keyrings/docker.asc
-      fi
-      local docker_suite
-      # shellcheck disable=SC1091
-      docker_suite="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")"
-      tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
+  if [[ ! -f /etc/apt/keyrings/docker.asc ]]; then
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+  fi
+  local docker_suite
+  # shellcheck disable=SC1091
+  docker_suite="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")"
+  tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
 Types: deb
 URIs: https://download.docker.com/linux/ubuntu
 Suites: ${docker_suite}
@@ -537,31 +535,135 @@ Components: stable
 Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
-      apt-get update -y
-      apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-    fi
+  apt-get update -y
+}
+
+docker_install_packages() {
+  local -a pkgs=("$@")
+  if ((${#pkgs[@]} == 0)); then
+    pkgs=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
   fi
+  docker_ensure_apt_repo
+  if ((DRY_RUN)); then
+    info "[dry-run] apt-get install -y ${pkgs[*]}"
+    return 0
+  fi
+  apt-get install -y "${pkgs[@]}"
+}
+
+ensure_docker_group_user() {
+  local invoker="${SUDO_USER:-}"
+  local docker_gid=""
+  if [[ -z "${invoker}" || "${invoker}" == "root" ]]; then
+    info "No sudo invoker; skip docker group membership (root can still use the socket)"
+    return 0
+  fi
+  if ! getent group docker >/dev/null 2>&1; then
+    warn "docker group does not exist yet; skip usermod"
+    return 0
+  fi
+  docker_gid="$(getent group docker | cut -d: -f3)"
+  if user_in_group "${invoker}" docker; then
+    ok "User ${invoker} is already in the docker group"
+    if session_has_gid "${docker_gid}"; then
+      ok "docker group is already active in this session (no re-login needed)"
+    else
+      warn "User ${invoker} is in the docker group, but it is not active in this session."
+      warn "sudo docker still works. For passwordless docker: log out/in, or run: newgrp docker"
+    fi
+    return 0
+  fi
+  run usermod -aG docker "${invoker}"
+  warn "User ${invoker} added to docker group (log out/in or newgrp docker for it to apply). sudo docker still works."
+}
+
+phase_docker() {
+  header "3. Docker Engine + Compose plugin"
+  need_root
+  local snap_pkg=0 snap_path=0 engine_ok=0 compose_ok=0
+
+  if docker_snap_pkg_present; then
+    snap_pkg=1
+  fi
+  if docker_path_is_snap; then
+    snap_path=1
+  fi
+  if ((snap_pkg || snap_path)); then
+    docker_warn_snap
+  fi
+  if ((snap_path)); then
+    phase_fail docker "PATH docker is the snap binary. Remove snap Docker before this stack (bind mounts + GPU)."
+  fi
+  if ((snap_pkg)) && docker_engine_present; then
+    warn "Snap package 'docker' is installed alongside a non-snap docker binary. Remove the snap to avoid PATH/socket conflicts."
+  fi
+
+  if docker_engine_present; then
+    engine_ok=1
+    ok "Docker already installed: $(docker --version) ($(docker_bin_path))"
+  fi
+  if docker_compose_present; then
+    compose_ok=1
+    ok "Compose already present: $(docker compose version)"
+  fi
+
+  if ((engine_ok && compose_ok)); then
+    ok "Skipping Docker Engine reinstall"
+  elif ((engine_ok)); then
+    info "Docker Engine is present; installing the Compose plugin only"
+    docker_install_packages docker-compose-plugin
+  else
+    info "Installing Docker Engine + Compose plugin from https://download.docker.com/linux/ubuntu"
+    docker_install_packages docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  fi
+
   run systemctl enable --now docker
   if ((DRY_RUN)); then
-    info "[dry-run] docker run hello-world"
+    info "[dry-run] systemctl is-active docker; docker info; docker run --rm hello-world"
   else
+    if ! systemctl is-active --quiet docker; then
+      phase_fail docker "docker.service is not active"
+    fi
+    ok "docker.service is enabled and active"
+    if docker info >/dev/null 2>&1; then
+      ok "docker info (daemon reachable)"
+    else
+      phase_fail docker "docker daemon is not reachable (docker info failed)"
+    fi
     docker run --rm hello-world >/dev/null
     ok "hello-world"
   fi
-  if ! docker compose version >/dev/null 2>&1; then
-    phase_fail docker "docker compose plugin missing"
+
+  if ((DRY_RUN)); then
+    if docker_compose_present; then
+      ok "Compose: $(docker compose version)"
+    else
+      info "[dry-run] would require docker compose plugin"
+    fi
+  else
+    if ! docker_compose_present; then
+      phase_fail docker "docker compose plugin missing"
+    fi
+    ok "$(docker compose version)"
   fi
-  ok "$(docker compose version)"
+
   if command -v nvidia-ctk >/dev/null 2>&1; then
     run nvidia-ctk runtime configure --runtime=docker
-    run systemctl restart docker
-    ok "nvidia-ctk runtime configured"
+    if ((DRY_RUN)); then
+      info "[dry-run] would restart docker after nvidia-ctk and check /etc/docker/daemon.json"
+    else
+      run systemctl restart docker
+      if [[ -f /etc/docker/daemon.json ]]; then
+        ok "nvidia-ctk runtime configured ($(nvidia-ctk --version 2>/dev/null | head -n1 || echo daemon.json updated))"
+      else
+        warn "nvidia-ctk ran but /etc/docker/daemon.json is missing"
+      fi
+    fi
+  else
+    warn "nvidia-ctk not found; GPU runtime wiring runs in --phase nvidia (re-run docker after that if needed)"
   fi
-  local invoker="${SUDO_USER:-}"
-  if [[ -n "${invoker}" && "${invoker}" != "root" ]]; then
-    run usermod -aG docker "${invoker}"
-    warn "User ${invoker} added to docker group (log out/in for it to apply). sudo docker still works."
-  fi
+
+  ensure_docker_group_user
   phase_pass docker
 }
 
@@ -569,116 +671,475 @@ EOF
 select_disk() {
   local role="$1"
   local choice
-  info "Available disk IDs:"
+  info "Available disk IDs (disks and partitions):"
   local id
   for id in /dev/disk/by-id/*; do
     [[ -e "${id}" ]] || continue
-    [[ "${id}" == *"-part"* ]] && continue
     printf '  %s -> %s\n' "${id}" "$(readlink -f "${id}" 2>/dev/null || true)"
   done
   echo
-  lsblk -d -o NAME,SIZE,MODEL,TRAN,SERIAL
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,TRAN,MODEL,SERIAL
   echo
-  read_value "Stable /dev/disk/by-id path for ${role}" choice ""
+  read_value "Stable /dev/disk/by-id path for ${role} (disk or partition)" choice ""
   if [[ ! -e "${choice}" && ${DRY_RUN} -eq 0 ]]; then
     die "Not a device: ${choice}"
   fi
   printf '%s' "${choice}"
 }
 
-ensure_fstab_line() {
-  local uuid="$1" mountpoint="$2"
+# Probe a disk or partition. Sets SCRATCH_FS_DEV, SCRATCH_FS_TYPE, SCRATCH_FS_UUID,
+# SCRATCH_FS_MP (empty if no reusable filesystem). Exit 2 from python = multiple FS.
+scratch_probe() {
+  local spec="$1"
+  SCRATCH_FS_DEV=""
+  SCRATCH_FS_TYPE=""
+  SCRATCH_FS_UUID=""
+  SCRATCH_FS_MP=""
   local line
-  line="UUID=${uuid} ${mountpoint} ext4 defaults,noatime,x-systemd.device-timeout=15 0 2"
-  if grep -q " ${mountpoint} " /etc/fstab 2>/dev/null; then
-    ok "fstab already has ${mountpoint}"
-    return 0
+  line="$(python3 - "${spec}" <<'PY'
+import json, os, subprocess, sys
+
+spec = sys.argv[1]
+real = os.path.realpath(spec) if os.path.exists(spec) else spec
+SKIP = {"swap", "LVM2_member", "crypto_LUKS", "iso9660"}
+
+
+def blkid(dev, key):
+    try:
+        return subprocess.check_output(
+            ["blkid", "-s", key, "-o", "value", dev],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def collect(nodes, acc):
+    for n in nodes:
+        fs = n.get("fstype") or ""
+        uuid = n.get("uuid") or ""
+        path = n.get("path") or ("/dev/" + n["name"])
+        mp = n.get("mountpoint") or ""
+        if fs and fs not in SKIP:
+            acc.append((os.path.realpath(path), fs, uuid, mp))
+        collect(n.get("children") or [], acc)
+
+
+try:
+    raw = subprocess.check_output(
+        ["lsblk", "-J", "-p", "-o", "NAME,PATH,TYPE,FSTYPE,UUID,MOUNTPOINT", real],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    devices = json.loads(raw).get("blockdevices") or []
+except Exception:
+    devices = []
+
+found = []
+collect(devices, found)
+
+self_fs = blkid(real, "TYPE")
+self_uuid = blkid(real, "UUID")
+if self_fs and self_fs not in SKIP:
+    mp = ""
+    for path, fs, uuid, m in found:
+        if path == os.path.realpath(real):
+            mp = m
+            if not self_uuid:
+                self_uuid = uuid
+            break
+    print(f"{real}|{self_fs}|{self_uuid}|{mp}")
+    sys.exit(0)
+
+usable = found
+if len(usable) == 1:
+    path, fs, uuid, mp = usable[0]
+    print(f"{path}|{fs}|{uuid}|{mp}")
+    sys.exit(0)
+if len(usable) == 0:
+    print("|||")
+    sys.exit(0)
+print("MULTI|" + ",".join(p for p, *_ in usable), file=sys.stderr)
+sys.exit(2)
+PY
+)" || {
+    local rc=$?
+    if [[ ${rc} -eq 2 ]]; then
+      die "${spec} has more than one filesystem. Pass a /dev/disk/by-id/…-partN path."
+    fi
+    die "Failed to probe ${spec}"
+  }
+  IFS='|' read -r SCRATCH_FS_DEV SCRATCH_FS_TYPE SCRATCH_FS_UUID SCRATCH_FS_MP <<<"${line}"
+}
+
+unmount_device_tree() {
+  local dev="$1"
+  local mp
+  while read -r mp; do
+    [[ -n "${mp}" ]] || continue
+    info "Unmounting ${mp} (${dev})"
+    if ((DRY_RUN)); then
+      info "[dry-run] umount ${mp}"
+      continue
+    fi
+    umount "${mp}" || umount -l "${mp}" || die "Could not unmount ${mp}"
+  done < <(lsblk -nrpo MOUNTPOINT "${dev}" 2>/dev/null | awk 'NF' | sort -r)
+}
+
+ensure_fstab_line() {
+  local uuid="$1" mountpoint="$2" fstype="${3:-ext4}"
+  local line action
+  if [[ -z "${uuid}" || "${uuid}" == dry-run-uuid* ]]; then
+    if ((DRY_RUN)); then
+      info "[dry-run] fstab: UUID=<uuid> ${mountpoint} ${fstype} defaults,noatime,x-systemd.device-timeout=15 0 2 (no nofail)"
+      return 0
+    fi
+    die "No UUID for ${mountpoint}; refusing to write a non-UUID fstab line (would fall back to the root NVMe)"
   fi
+  line="UUID=${uuid} ${mountpoint} ${fstype} defaults,noatime,x-systemd.device-timeout=15 0 2"
   if ((DRY_RUN)); then
     info "[dry-run] fstab: ${line}"
     return 0
   fi
-  printf '%s\n' "${line}" >>/etc/fstab
-  ok "fstab added ${mountpoint} (no nofail — missing disk must not silently use the root NVMe)"
+  action="$(python3 - "${uuid}" "${mountpoint}" "${line}" <<'PY'
+import pathlib, sys
+
+uuid, mountpoint, line = sys.argv[1], sys.argv[2], sys.argv[3]
+path = pathlib.Path("/etc/fstab")
+raw = path.read_text() if path.exists() else ""
+out = []
+found = False
+action = "ADD"
+for orig in raw.splitlines():
+    stripped = orig.split("#", 1)[0].strip()
+    if not stripped:
+        out.append(orig)
+        continue
+    parts = stripped.split()
+    if len(parts) >= 2 and parts[1] == mountpoint:
+        found = True
+        if orig.strip() == line:
+            action = "KEEP"
+            out.append(orig)
+        else:
+            action = "REPLACE"
+            out.append(line)
+    else:
+        out.append(orig)
+if not found:
+    out.append(line)
+    action = "ADD"
+if action != "KEEP":
+    path.write_text("\n".join(out) + "\n")
+print(action)
+PY
+)"
+  case "${action}" in
+    KEEP)
+      ok "fstab already has UUID=${uuid} ${mountpoint} (no nofail)"
+      ;;
+    REPLACE)
+      ok "fstab updated ${mountpoint} to UUID=${uuid} (no nofail — missing disk must not silently use the root NVMe)"
+      ;;
+    ADD)
+      ok "fstab added ${mountpoint} by UUID (no nofail — missing disk must not silently use the root NVMe)"
+      ;;
+    *)
+      die "fstab helper returned unexpected status: ${action}"
+      ;;
+  esac
+}
+
+scratch_should_reuse() {
+  local dev="$1" fstype="$2" uuid="$3" mounted="$4" role="$5"
+  local reply=""
+  info "${role}: existing ${fstype} filesystem on ${dev} (UUID=${uuid}${mounted:+, mounted at ${mounted}})"
+  if ((DRY_RUN)); then
+    info "[dry-run] would offer to reuse this filesystem (default: keep it, no wipe/mkfs)"
+    return 0
+  fi
+  if ((ASSUME_YES)); then
+    ok "Reusing existing ${fstype} on ${dev} (--yes; will not format)"
+    return 0
+  fi
+  read -r -p "Reuse existing filesystem on ${dev} without formatting? [Y/n] " reply
+  [[ -z "${reply}" || "${reply}" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+require_erase_phrase() {
+  local phrase=""
+  if ((DRY_RUN)); then
+    info "[dry-run] would require typing ERASE-SCRATCH-DISKS before mkfs"
+    return 0
+  fi
+  read -r -p "Type ERASE-SCRATCH-DISKS to format the disk(s) listed above: " phrase
+  if [[ "${phrase}" != "ERASE-SCRATCH-DISKS" ]]; then
+    die "Aborted. Phrase did not match. Existing filesystems were not touched."
+  fi
+}
+
+format_scratch_device() {
+  local dev="$1" label="$2"
+  unmount_device_tree "${dev}"
+  if ((DRY_RUN)); then
+    info "[dry-run] wipefs -a ${dev} && mkfs.ext4 -F -L ${label} ${dev}"
+    return 0
+  fi
+  wipefs -a "${dev}" || true
+  mkfs.ext4 -F -L "${label}" "${dev}"
+}
+
+# Sets PREPARE_ACTION (reuse|format), PREPARE_UUID, PREPARE_FSTYPE, PREPARE_DEV, PREPARE_SELECTED.
+prepare_scratch_disk() {
+  local role="$1" selected="$2"
+  local reuse=0
+  PREPARE_ACTION="format"
+  PREPARE_UUID=""
+  PREPARE_FSTYPE="ext4"
+  PREPARE_DEV="${selected}"
+  PREPARE_SELECTED="${selected}"
+
+  if [[ ! -e "${selected}" ]]; then
+    if ((DRY_RUN)); then
+      info "[dry-run] ${role}: device ${selected} not present; would format or reuse after you pick a real by-id path"
+      PREPARE_UUID="dry-run-uuid"
+      PREPARE_ACTION="format"
+      return 0
+    fi
+    die "Not a device: ${selected}"
+  fi
+
+  scratch_probe "${selected}"
+  if [[ -n "${SCRATCH_FS_DEV}" && -n "${SCRATCH_FS_TYPE}" ]]; then
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT "${SCRATCH_FS_DEV}" || true
+    if scratch_should_reuse "${SCRATCH_FS_DEV}" "${SCRATCH_FS_TYPE}" "${SCRATCH_FS_UUID}" "${SCRATCH_FS_MP}" "${role}"; then
+      reuse=1
+    fi
+  else
+    info "${role}: no filesystem on ${selected} (will format ext4)"
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT "${selected}" || true
+  fi
+
+  if ((reuse)); then
+    PREPARE_ACTION="reuse"
+    PREPARE_DEV="${SCRATCH_FS_DEV}"
+    PREPARE_FSTYPE="${SCRATCH_FS_TYPE}"
+    PREPARE_UUID="${SCRATCH_FS_UUID}"
+    if [[ -z "${PREPARE_UUID}" ]]; then
+      die "Reused filesystem on ${PREPARE_DEV} has no UUID; cannot write a safe fstab line"
+    fi
+    if [[ -n "${SCRATCH_FS_MP}" && "${SCRATCH_FS_MP}" != "${SCRATCH_INCOMPLETE}" && "${SCRATCH_FS_MP}" != "${SCRATCH_TEMP}" ]]; then
+      warn "${PREPARE_DEV} is mounted at ${SCRATCH_FS_MP}; will remount at the scratch path"
+      unmount_device_tree "${PREPARE_DEV}"
+    fi
+    ok "${role}: reusing ${PREPARE_FSTYPE} on ${PREPARE_DEV} (UUID=${PREPARE_UUID})"
+    return 0
+  fi
+
+  PREPARE_ACTION="format"
+  PREPARE_DEV="${selected}"
+  PREPARE_FSTYPE="ext4"
+  PREPARE_UUID=""
+  info "Queued FORMAT (erase all data) for ${role}: ${selected}"
+}
+
+apply_scratch_format() {
+  local selected="$1" label="$2"
+  format_scratch_device "${selected}" "${label}"
+  PREPARE_UUID="$(blkid -s UUID -o value "${selected}" 2>/dev/null || true)"
+  if [[ -z "${PREPARE_UUID}" ]]; then
+    if ((DRY_RUN)); then
+      PREPARE_UUID="dry-run-uuid"
+    else
+      die "mkfs succeeded but blkid has no UUID for ${selected}"
+    fi
+  fi
+}
+
+scratch_mount_and_verify() {
+  local mountpoint="$1" token="$2"
+  if ((DRY_RUN)); then
+    info "[dry-run] mount ${mountpoint}, assert not rootfs, write-test, sentinel ${token}"
+    return 0
+  fi
+  systemctl daemon-reload
+  mount "${mountpoint}"
+  assert_not_rootfs "${mountpoint}"
+  local f h
+  f="${mountpoint}/.write-test"
+  dd if=/dev/urandom of="${f}" bs=1M count=32 status=none
+  sync
+  h="$(sha256sum "${f}" | awk '{print $1}')"
+  dd if="${f}" of=/dev/null bs=1M status=none
+  [[ "$(sha256sum "${f}" | awk '{print $1}')" == "${h}" ]] || die "${mountpoint} write test failed"
+  rm -f "${f}"
+  ok "Write test passed on ${mountpoint}"
+  write_sentinel "${mountpoint}" "${token}"
+}
+
+scratch_ensure_mountpoints() {
+  run mkdir -p "${SCRATCH_INCOMPLETE}" "${SCRATCH_TEMP}"
+}
+
+scratch_seed_dirs() {
+  if ((DRY_RUN)); then
+    info "[dry-run] mkdir plex-transcode/fileflows on ${SCRATCH_TEMP} (only after a real mount)"
+    return 0
+  fi
+  assert_not_rootfs "${SCRATCH_TEMP}"
+  mkdir -p "${SCRATCH_TEMP}/plex-transcode" "${SCRATCH_TEMP}/fileflows"
+  write_sentinel "${SCRATCH_TEMP}/plex-transcode" "scratch-temp"
+  write_sentinel "${SCRATCH_TEMP}/fileflows" "scratch-temp"
+  if [[ -n "${PUID:-}" && -n "${PGID:-}" ]]; then
+    chown "${PUID}:${PGID}" "${SCRATCH_INCOMPLETE}" "${SCRATCH_TEMP}" \
+      "${SCRATCH_TEMP}/plex-transcode" "${SCRATCH_TEMP}/fileflows" 2>/dev/null || true
+  fi
+}
+
+scratch_dry_run_report() {
+  info "[dry-run] host scratch devices (SATA / existing filesystems):"
+  python3 - <<'PY' || true
+import json, subprocess
+
+def run(cmd):
+    try:
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return ""
+
+raw = run(["lsblk", "-J", "-o", "NAME,TYPE,FSTYPE,UUID,MOUNTPOINT,TRAN,SIZE,LABEL"])
+if not raw:
+    print("  (lsblk failed)")
+    raise SystemExit(0)
+data = json.loads(raw).get("blockdevices") or []
+
+def walk(dev, disk_tran, disk_name, indent="  "):
+    tran = dev.get("tran") or disk_tran
+    name = dev.get("name")
+    dtype = dev.get("type")
+    if dtype == "disk":
+        disk_tran, disk_name = tran, name
+    if disk_tran == "sata" or dtype in ("disk", "part"):
+        fs = dev.get("fstype") or "-"
+        uuid = dev.get("uuid") or "-"
+        mp = dev.get("mountpoint") or "-"
+        size = dev.get("size") or ""
+        label = dev.get("label") or ""
+        extra = f" fstype={fs} uuid={uuid} mount={mp}"
+        if label:
+            extra += f" label={label}"
+        print(f"{indent}{name} ({dtype} {size}{(' ' + (tran or '')) if tran else ''}){extra}")
+        if fs not in ("-", "", None) and fs not in ("swap", "LVM2_member"):
+            print(f"{indent}  -> would offer to reuse this filesystem (default) or format after ERASE-SCRATCH-DISKS")
+    for ch in dev.get("children") or []:
+        walk(ch, disk_tran, disk_name, indent + "  ")
+
+for d in data:
+    walk(d, d.get("tran"), d.get("name"))
+PY
+  info "[dry-run] would prompt for two /dev/disk/by-id paths, reuse existing FS by default, mkdir mountpoints,"
+  info "[dry-run] write fstab by UUID (no nofail), mount, write-test, sentinels, scratch dirs, docker drop-in"
 }
 
 phase_scratch() {
   header "4. Scratch disks"
   need_root
-  local d1 d2 uuid1 uuid2
-  if ((DRY_RUN)); then
-    info "[dry-run] would list /dev/disk/by-id, require typing ERASE-SCRATCH-DISKS, mkfs.ext4, fstab by UUID (no nofail)"
-    write_scratch_dropin
-    phase_pass scratch
-    return 0
-  fi
+  load_env
+  local d1 d2 uuid1 uuid2 fs1 fs2 action1 action2 sel1 sel2
+
   if is_mount "${SCRATCH_INCOMPLETE}" && is_mount "${SCRATCH_TEMP}"; then
-    assert_not_rootfs "${SCRATCH_INCOMPLETE}"
-    assert_not_rootfs "${SCRATCH_TEMP}"
+    if ((DRY_RUN)); then
+      info "[dry-run] scratch mountpoints are already mounted; would verify not-rootfs, sentinels, fstab UUIDs"
+    else
+      assert_not_rootfs "${SCRATCH_INCOMPLETE}"
+      assert_not_rootfs "${SCRATCH_TEMP}"
+    fi
     if check_sentinel "${SCRATCH_INCOMPLETE}" "scratch-incomplete" && \
        check_sentinel "${SCRATCH_TEMP}" "scratch-temp"; then
       ok "Scratch mounts already present with sentinels"
+      uuid1="$(findmnt -n -o UUID "${SCRATCH_INCOMPLETE}" 2>/dev/null || true)"
+      uuid2="$(findmnt -n -o UUID "${SCRATCH_TEMP}" 2>/dev/null || true)"
+      fs1="$(findmnt -n -o FSTYPE "${SCRATCH_INCOMPLETE}" 2>/dev/null || echo ext4)"
+      fs2="$(findmnt -n -o FSTYPE "${SCRATCH_TEMP}" 2>/dev/null || echo ext4)"
+      ensure_fstab_line "${uuid1}" "${SCRATCH_INCOMPLETE}" "${fs1}"
+      ensure_fstab_line "${uuid2}" "${SCRATCH_TEMP}" "${fs2}"
+      scratch_seed_dirs
       write_scratch_dropin
       phase_pass scratch
       return 0
     fi
+    warn "Scratch paths are mounted but sentinels are missing; continuing so fstab/sentinels can be repaired (will not format unless you opt in)"
+  fi
+
+  if ((DRY_RUN)); then
+    scratch_dry_run_report
+    uuid1="$(findmnt -n -o UUID "${SCRATCH_INCOMPLETE}" 2>/dev/null || echo dry-run-uuid1)"
+    uuid2="$(findmnt -n -o UUID "${SCRATCH_TEMP}" 2>/dev/null || echo dry-run-uuid2)"
+    ensure_fstab_line "${uuid1}" "${SCRATCH_INCOMPLETE}" ext4
+    ensure_fstab_line "${uuid2}" "${SCRATCH_TEMP}" ext4
+    scratch_ensure_mountpoints
+    scratch_seed_dirs
+    write_scratch_dropin
+    phase_pass scratch
+    return 0
   fi
 
   info "Disk 1 = SABnzbd incomplete. Disk 2 = FileFlows temp + Plex transcode."
   info "These are the two 2.5\" SATA SSDs, not the NVMe root, not RAID."
+  info "If a disk already has a filesystem (whole-disk or partition, mounted or not), you can keep it."
   d1="$(select_disk "SABnzbd incomplete (disk 1)")"
   d2="$(select_disk "FileFlows temp + Plex transcode (disk 2)")"
   if [[ "${d1}" == "${d2}" ]]; then
     die "Pick two different disks"
   fi
-  info "Will FORMAT (erase all data):"
-  info "  disk1 ${d1}"
-  lsblk -o NAME,SIZE,MODEL,SERIAL,MOUNTPOINT "${d1}" || true
-  info "  disk2 ${d2}"
-  lsblk -o NAME,SIZE,MODEL,SERIAL,MOUNTPOINT "${d2}" || true
-  if ((DRY_RUN)); then
-    info "[dry-run] would require typing ERASE-SCRATCH-DISKS"
-  else
-    local phrase=""
-    read -r -p "Type ERASE-SCRATCH-DISKS to format both disks: " phrase
-    if [[ "${phrase}" != "ERASE-SCRATCH-DISKS" ]]; then
-      die "Aborted. Phrase did not match."
+  if [[ "$(readlink -f "${d1}")" == "$(readlink -f "${d2}")" ]]; then
+    die "Pick two different disks"
+  fi
+
+  prepare_scratch_disk "SABnzbd incomplete (disk 1)" "${d1}"
+  action1="${PREPARE_ACTION}"
+  sel1="${PREPARE_SELECTED}"
+  uuid1="${PREPARE_UUID}"
+  fs1="${PREPARE_FSTYPE}"
+  d1="${PREPARE_DEV}"
+
+  prepare_scratch_disk "FileFlows temp + Plex transcode (disk 2)" "${d2}"
+  action2="${PREPARE_ACTION}"
+  sel2="${PREPARE_SELECTED}"
+  uuid2="${PREPARE_UUID}"
+  fs2="${PREPARE_FSTYPE}"
+  d2="${PREPARE_DEV}"
+
+  if [[ "${action1}" == "format" || "${action2}" == "format" ]]; then
+    info "Disks that will be erased:"
+    [[ "${action1}" == "format" ]] && info "  ${sel1} (SABnzbd incomplete)"
+    [[ "${action2}" == "format" ]] && info "  ${sel2} (FileFlows temp + Plex transcode)"
+    require_erase_phrase
+    if [[ "${action1}" == "format" ]]; then
+      apply_scratch_format "${sel1}" "scratch-inc"
+      uuid1="${PREPARE_UUID}"
+      fs1="ext4"
+      d1="${sel1}"
     fi
-    wipefs -a "${d1}" || true
-    wipefs -a "${d2}" || true
-    mkfs.ext4 -F -L scratch-inc "${d1}"
-    mkfs.ext4 -F -L scratch-tmp "${d2}"
+    if [[ "${action2}" == "format" ]]; then
+      apply_scratch_format "${sel2}" "scratch-tmp"
+      uuid2="${PREPARE_UUID}"
+      fs2="ext4"
+      d2="${sel2}"
+    fi
   fi
-  uuid1="$(blkid -s UUID -o value "${d1}" 2>/dev/null || echo dry-run-uuid1)"
-  uuid2="$(blkid -s UUID -o value "${d2}" 2>/dev/null || echo dry-run-uuid2)"
-  run mkdir -p "${SCRATCH_INCOMPLETE}" "${SCRATCH_TEMP}"
-  ensure_fstab_line "${uuid1}" "${SCRATCH_INCOMPLETE}"
-  ensure_fstab_line "${uuid2}" "${SCRATCH_TEMP}"
-  if ((DRY_RUN)); then
-    info "[dry-run] mount ${SCRATCH_INCOMPLETE} ${SCRATCH_TEMP}"
-  else
-    systemctl daemon-reload
-    mount "${SCRATCH_INCOMPLETE}"
-    mount "${SCRATCH_TEMP}"
-    assert_not_rootfs "${SCRATCH_INCOMPLETE}"
-    assert_not_rootfs "${SCRATCH_TEMP}"
-    local f1 f2 h1 h2
-    f1="${SCRATCH_INCOMPLETE}/.write-test"
-    f2="${SCRATCH_TEMP}/.write-test"
-    dd if=/dev/urandom of="${f1}" bs=1M count=32 status=none
-    dd if=/dev/urandom of="${f2}" bs=1M count=32 status=none
-    sync
-    h1="$(sha256sum "${f1}" | awk '{print $1}')"
-    h2="$(sha256sum "${f2}" | awk '{print $1}')"
-    dd if="${f1}" of=/dev/null bs=1M status=none
-    dd if="${f2}" of=/dev/null bs=1M status=none
-    [[ "$(sha256sum "${f1}" | awk '{print $1}')" == "${h1}" ]] || die "scratch disk 1 write test failed"
-    [[ "$(sha256sum "${f2}" | awk '{print $1}')" == "${h2}" ]] || die "scratch disk 2 write test failed"
-    rm -f "${f1}" "${f2}"
-    ok "Write tests passed"
-    write_sentinel "${SCRATCH_INCOMPLETE}" "scratch-incomplete"
-    write_sentinel "${SCRATCH_TEMP}" "scratch-temp"
+
+  if [[ "$(readlink -f "${d1}" 2>/dev/null || printf '%s' "${d1}")" == "$(readlink -f "${d2}" 2>/dev/null || printf '%s' "${d2}")" ]]; then
+    die "Both roles resolved to the same block device"
   fi
+
+  scratch_ensure_mountpoints
+  ensure_fstab_line "${uuid1}" "${SCRATCH_INCOMPLETE}" "${fs1}"
+  ensure_fstab_line "${uuid2}" "${SCRATCH_TEMP}" "${fs2}"
+  scratch_mount_and_verify "${SCRATCH_INCOMPLETE}" "scratch-incomplete"
+  scratch_mount_and_verify "${SCRATCH_TEMP}" "scratch-temp"
+  scratch_seed_dirs
   write_scratch_dropin
   phase_pass scratch
 }

@@ -115,6 +115,60 @@ need_root() {
   fi
 }
 
+user_in_group() {
+  local user="$1"
+  local group="$2"
+  id -nG "${user}" 2>/dev/null | tr ' ' '\n' | grep -qx "${group}"
+}
+
+# True if the invoking user's original shell already has this GID
+# (so a re-login / newgrp is not required for this session).
+session_has_gid() {
+  local gid="$1"
+  local pid="${PPID}"
+  local comm parent groups
+  if [[ -z "${gid}" || ! -r "/proc/${pid}/status" ]]; then
+    return 1
+  fi
+  comm="$(tr -d '\0' <"/proc/${pid}/comm" 2>/dev/null || true)"
+  if [[ "${comm}" == "sudo" ]]; then
+    parent="$(awk '/^PPid:/{print $2}' "/proc/${pid}/status" 2>/dev/null || true)"
+    if [[ -n "${parent}" && -r "/proc/${parent}/status" ]]; then
+      pid="${parent}"
+    fi
+  fi
+  groups="$(awk '/^Groups:/{for (i = 2; i <= NF; i++) printf " %s", $i}' "/proc/${pid}/status" 2>/dev/null || true)"
+  [[ " ${groups} " == *" ${gid} "* ]]
+}
+
+docker_bin_path() {
+  command -v docker 2>/dev/null || true
+}
+
+docker_path_is_snap() {
+  local p
+  p="$(docker_bin_path)"
+  [[ "${p}" == /snap/* || "${p}" == */snap/* ]]
+}
+
+docker_snap_pkg_present() {
+  if command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
+    return 0
+  fi
+  docker_path_is_snap
+}
+
+docker_engine_present() {
+  local p
+  p="$(docker_bin_path)"
+  [[ -n "${p}" ]] && ! docker_path_is_snap
+}
+
+docker_compose_present() {
+  docker_engine_present || return 1
+  docker compose version >/dev/null 2>&1
+}
+
 confirm_continue() {
   local prompt="${1:-Continue? [y/N]}"
   local reply
