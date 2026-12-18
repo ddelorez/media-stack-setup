@@ -3,13 +3,15 @@
 # Usage: sudo ./setup.sh
 #        sudo ./setup.sh --phase preflight
 #        sudo ./setup.sh --dry-run --phase nvidia
-set -euo pipefail
+set -eEuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/scripts/lib.sh"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/scripts/wire.sh"
+
+trap 'on_unexpected_err "$LINENO" "$BASH_COMMAND"' ERR
 
 PHASE="all"
 NVIDIA_TEST_IMAGE="nvidia/cuda:12.8.1-base-ubuntu24.04"
@@ -30,6 +32,9 @@ Phases:
   preflight  nvidia  docker  scratch  nfs  folders  secrets  containers  summary
 
 Logs: ./logs/setup.log  (secret values are stripped)
+
+If a step says reboot (NVIDIA driver), that is normal. After reboot, run the
+exact sudo ./setup.sh --phase nvidia command it printed — not a guess.
 EOF
 }
 
@@ -59,23 +64,46 @@ done
 
 load_env
 
+PHASE_BLURB() {
+  case "$1" in
+    preflight) printf '%s' "check Ubuntu, install helper programs, look at disks/network/GPU" ;;
+    nvidia) printf '%s' "install the NVIDIA graphics driver (you may need to reboot once)" ;;
+    docker) printf '%s' "install Docker (the program that runs the media apps in containers)" ;;
+    scratch) printf '%s' "attach the two SATA SSDs as fast scratch disks" ;;
+    nfs) printf '%s' "connect the Synology NAS library over the network (NFS)" ;;
+    folders) printf '%s' "create folders and match the NAS user ID numbers" ;;
+    secrets) printf '%s' "store passwords and API tokens in a private .env file" ;;
+    containers) printf '%s' "download and start the apps (Plex, SABnzbd, Sonarr, …)" ;;
+    summary) printf '%s' "print LAN web addresses and re-check health" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 offer_next() {
   local next="$1"
   if [[ "${PHASE}" != "all" ]]; then
+    info "This run was only --phase ${PHASE}. To do the next step (${next}: $(PHASE_BLURB "${next}")):"
+    info "  $(next_phase_command "${next}")"
     return 0
   fi
   if ((DRY_RUN)); then
-    info "Next phase would be: ${next}"
+    info "Next phase would be: ${next} ($(PHASE_BLURB "${next}"))"
     return 0
   fi
   if ((ASSUME_YES)); then
     return 0
   fi
   printf '\n'
+  info "Next step is '${next}': $(PHASE_BLURB "${next}")"
+  info "Type y and Enter to continue, or just Enter to stop here (nothing is lost)."
   if confirm_continue "Run next phase (${next})? [y/N]"; then
     return 0
   fi
-  info "Stopped before ${next}. Resume with: sudo ./setup.sh --phase ${next}"
+  SETUP_HANDLED_EXIT=1
+  stop_summary \
+    "You chose to stop before '${next}'." \
+    "No. This is a normal pause. Finished steps stay done." \
+    "$(next_phase_command "${next}")"
   exit 0
 }
 
@@ -316,11 +344,17 @@ PY
 
 # --- 1. preflight -----------------------------------------------------------
 phase_preflight() {
+  CURRENT_PHASE="preflight"
   header "1. Preflight"
-  local os_id os_ver pkg missing ufw_status line kind msg section
+  local os_id os_ver ufw_status kind msg section
+  phase_intro "Preflight" \
+    "This first step only checks the computer and installs small helper programs (curl, python3, disk tools, …)." \
+    "It does not format disks, does not install NVIDIA or Docker, and does not change your media files." \
+    "You should see [ok] / [warn] lines. Warnings are hints, not a crash." \
+    "If a required program is missing, the script uses Ubuntu's package installer (apt) to add it."
   info "Bare-metal Ubuntu 26.04 install (step 0): docs/ubuntu-install.md"
   if [[ ! -f /etc/os-release ]]; then
-    phase_fail preflight "/etc/os-release missing"
+    phase_fail preflight "/etc/os-release missing (this does not look like a normal Ubuntu install)"
   fi
   # shellcheck disable=SC1091
   source /etc/os-release
@@ -338,21 +372,7 @@ phase_preflight() {
     ok "Ubuntu 26.04"
   fi
 
-  missing=()
-  for pkg in curl ca-certificates gnupg lsb-release jq python3 awk sed grep iproute2 \
-    util-linux mount nfs-common pciutils usbutils smartmontools ethtool mokutil; do
-    if dpkg -s "${pkg}" >/dev/null 2>&1; then
-      ok "package ${pkg}"
-    else
-      missing+=("${pkg}")
-    fi
-  done
-  if ((${#missing[@]})); then
-    info "Installing missing packages: ${missing[*]}"
-    need_root
-    run apt-get update -y
-    run apt-get install -y "${missing[@]}"
-  fi
+  ensure_base_packages 1
 
   if curl -fsS --max-time 10 https://download.docker.com/linux/ubuntu/gpg >/dev/null; then
     ok "Internet: Docker apt repo reachable"
@@ -391,8 +411,12 @@ phase_preflight() {
   done < <(preflight_disks)
 
   info "NICs:"
-  ip -br link || true
-  ip -br addr || true
+  if command -v ip >/dev/null 2>&1; then
+    ip -br link || true
+    ip -br addr || true
+  else
+    warn "ip (package iproute2) is not on PATH yet — re-run preflight without --dry-run so it can be installed"
+  fi
   if command -v lshw >/dev/null 2>&1; then
     lshw -class network -short 2>/dev/null || true
   fi
@@ -417,7 +441,7 @@ phase_preflight() {
   if [[ -e /dev/nvidia0 ]] || ls /dev/nvidia* >/dev/null 2>&1; then
     ok "NVIDIA device nodes present"
   else
-    warn "No /dev/nvidia* yet (expected before the nvidia phase)"
+    warn "No NVIDIA device files yet under /dev/nvidia* (normal before the nvidia phase; they appear after the driver loads)"
   fi
   if command -v ufw >/dev/null 2>&1; then
     ufw_status="$(ufw status 2>/dev/null | head -n1 || true)"
@@ -432,74 +456,219 @@ phase_preflight() {
 }
 
 # --- 2. nvidia --------------------------------------------------------------
-phase_nvidia() {
-  header "2. NVIDIA driver + container toolkit"
-  need_root
-  if ((DRY_RUN)); then
-    info "[dry-run] would install linux-headers, ubuntu-drivers autoinstall, nvidia-container-toolkit,"
-    info "[dry-run] nvidia-ctk runtime configure --runtime=docker, then docker run --rm --gpus all ${NVIDIA_TEST_IMAGE} nvidia-smi"
-    phase_pass nvidia
+nvidia_smi_ok() {
+  command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1
+}
+
+nvidia_driver_packages_present() {
+  dpkg-query -W -f='${Package} ${Status}\n' \
+    'nvidia-driver-*' 'linux-modules-nvidia-*' 'nvidia-dkms-*' 'nvidia-kernel-*' 2>/dev/null |
+    grep -q 'install ok installed'
+}
+
+nvidia_write_reboot_mark() {
+  mkdir -p "${LOG_DIR}"
+  printf 'BOOT_ID=%s\nKERNEL=%s\nTIME=%s\n' \
+    "$(current_boot_id)" "$(uname -r)" "$(date -Iseconds)" >"${NVIDIA_REBOOT_MARK}"
+}
+
+nvidia_clear_reboot_mark() {
+  rm -f "${NVIDIA_REBOOT_MARK}"
+}
+
+nvidia_same_boot_as_mark() {
+  local marked current
+  [[ -f "${NVIDIA_REBOOT_MARK}" ]] || return 1
+  marked="$(awk -F= '/^BOOT_ID=/{print $2; exit}' "${NVIDIA_REBOOT_MARK}")"
+  current="$(current_boot_id)"
+  [[ -n "${marked}" && -n "${current}" && "${marked}" == "${current}" ]]
+}
+
+nvidia_secure_boot_state() {
+  if ! command -v mokutil >/dev/null 2>&1; then
+    printf '%s' "unknown"
     return 0
   fi
-  if ! command -v lspci >/dev/null 2>&1 || ! lspci | grep -qi nvidia; then
-    phase_fail nvidia "No NVIDIA GPU in lspci. This stack expects a GTX 1660 Ti."
-  fi
-  run apt-get update -y
-  run apt-get install -y linux-headers-"$(uname -r)" build-essential dkms ubuntu-drivers-common
-  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
-    ok "nvidia-smi already works on the host"
-    nvidia-smi || true
+  local sb
+  sb="$(mokutil --sb-state 2>/dev/null || true)"
+  if echo "${sb}" | grep -qi 'SecureBoot enabled'; then
+    printf '%s' "enabled"
+  elif echo "${sb}" | grep -qi 'SecureBoot disabled'; then
+    printf '%s' "disabled"
   else
-    info "Installing the Ubuntu-recommended NVIDIA driver (Turing: proprietary or -open both work)"
-    if ((DRY_RUN)); then
-      info "[dry-run] ubuntu-drivers autoinstall"
-    else
-      ubuntu-drivers list || true
-      run ubuntu-drivers autoinstall
-    fi
-    if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi >/dev/null 2>&1; then
-      warn "Driver packages installed but nvidia-smi is not live yet."
-      warn "Reboot, then re-run: sudo ./setup.sh --phase nvidia"
-      phase_fail nvidia "Reboot required before nvidia-smi works"
-    fi
-    nvidia-smi
-    ok "Host nvidia-smi"
+    printf '%s' "unknown"
   fi
+}
 
-  info "Installing NVIDIA Container Toolkit (official apt repo)"
-  if [[ ! -f /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg ]]; then
-    if ((DRY_RUN)); then
-      info "[dry-run] install nvidia-container-toolkit keyring"
-    else
-      curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | \
-        gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-      curl -sS -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
-        sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
-        tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
+nvidia_mok_pending() {
+  command -v mokutil >/dev/null 2>&1 || return 1
+  local out
+  out="$(mokutil --list-new 2>/dev/null || true)"
+  [[ -n "${out}" && ! "${out}" =~ [Nn]o\ new\ keys ]]
+}
+
+nvidia_print_reboot_needed() {
+  local sb
+  sb="$(nvidia_secure_boot_state)"
+  nvidia_write_reboot_mark
+  info "The NVIDIA driver packages are on disk, but the running kernel has not loaded them yet."
+  info "nvidia-smi (the 'is my GPU working?' command) will stay quiet until you reboot."
+  info "This is expected. Nothing is broken and no disks were formatted."
+  if [[ "${sb}" == "enabled" ]]; then
+    info "Secure Boot is ON. That is a firmware lock that only loads signed drivers."
+    info "Ubuntu may ask you to enroll a Machine Owner Key (MOK) — a one-time 'yes, trust this Ubuntu key' step."
+    info "After you type sudo reboot:"
+    info "  1. A blue box titled MokManager / Enroll MOK may appear before Ubuntu starts. That is normal."
+    info "  2. Choose Enroll MOK → Continue → Yes. If it asks for a password, use the one the installer just showed you (not your Ubuntu login)."
+    info "  3. The machine then boots Ubuntu as usual."
+    info "If you never see a blue box, that is also OK when Ubuntu installed a pre-signed driver."
+  else
+    info "Secure Boot is ${sb}. After reboot the driver should load without a blue MOK screen."
+  fi
+  info "After Ubuntu is back, SSH in, cd back to this folder, and run the same nvidia step again."
+  phase_stop nvidia \
+    "NVIDIA driver packages are installed. The GPU tool nvidia-smi cannot work until Linux is restarted (and, if a blue MOK screen appears, you enroll the key)." \
+    "No. This is the normal reboot pause after installing graphics drivers." \
+    "$(next_phase_command nvidia)"
+}
+
+nvidia_print_load_failed() {
+  local sb dmesg_hint=""
+  sb="$(nvidia_secure_boot_state)"
+  info "You already rebooted (or the driver was installed on an earlier boot) and nvidia-smi still does not work."
+  info "This is not the 'please reboot' pause. The driver is installed but Linux did not load it."
+  info "Secure Boot state: ${sb}"
+  if nvidia_mok_pending; then
+    warn "A new MOK (Machine Owner Key) is waiting to be enrolled. Reboot again and this time complete the blue Enroll MOK screen."
+  fi
+  if [[ "${sb}" == "enabled" ]]; then
+    info "Most common cause with Secure Boot ON: the NVIDIA module is unsigned or the MOK was skipped."
+    info "Pick one of these, then re-run the nvidia phase:"
+    info "  A) Reboot again and enroll MOK (blue screen: Enroll MOK → Continue → Yes)."
+    info "  B) Turn Secure Boot OFF in the HP/Omen firmware (esc → BIOS/UEFI → Security / Boot Options → Secure Boot), then reboot."
+    info "  C) Read docs/ubuntu-install.md — section 'Secure Boot and the NVIDIA driver'."
+  else
+    info "Secure Boot is not enabled, so MOK is probably not the issue."
+    info "Useful checks (copy-paste):"
+    info "  lsmod | grep -i nvidia"
+    info "  sudo dmesg | grep -iE 'nvidia|secure|mok|lockdown|key'"
+    info "  ubuntu-drivers list"
+  fi
+  if command -v dmesg >/dev/null 2>&1; then
+    dmesg_hint="$(dmesg 2>/dev/null | grep -iE 'nvidia.*(denied|required key|lockdown|module verification)' | tail -n 5 || true)"
+    if [[ -n "${dmesg_hint}" ]]; then
+      warn "Kernel log hint:"
+      printf '%s\n' "${dmesg_hint}"
     fi
   fi
+  phase_fail nvidia "NVIDIA driver is installed but still not loaded after reboot (often Secure Boot / MOK). See the steps printed above."
+}
+
+nvidia_install_kernel_headers() {
+  local krel
+  krel="$(uname -r)"
+  if ((DRY_RUN)); then
+    info "[dry-run] apt-get install linux-headers-${krel} build-essential dkms ubuntu-drivers-common"
+    return 0
+  fi
+  apt-get update -y
+  if apt-get install -y "linux-headers-${krel}" build-essential dkms ubuntu-drivers-common; then
+    ok "Kernel headers for ${krel}"
+    return 0
+  fi
+  warn "No linux-headers-${krel} package. Trying linux-headers-generic (common after a kernel update)."
+  apt-get install -y linux-headers-generic build-essential dkms ubuntu-drivers-common || \
+    die "Could not install kernel headers. Reboot into a current Ubuntu kernel, then re-run: $(next_phase_command nvidia)"
+}
+
+nvidia_install_toolkit() {
+  info "Installing NVIDIA Container Toolkit (lets Docker containers use the GPU)."
+  ensure_nvidia_toolkit_repo
   run apt-get update -y
   run apt-get install -y nvidia-container-toolkit
-  if command -v nvidia-ctk >/dev/null 2>&1; then
-    run nvidia-ctk runtime configure --runtime=docker || warn "nvidia-ctk configure skipped (Docker may not be installed yet)"
+  if ! command -v nvidia-ctk >/dev/null 2>&1; then
+    warn "nvidia-ctk (toolkit helper) is not on PATH yet"
+    return 0
+  fi
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    run nvidia-ctk runtime configure --runtime=docker
     if systemctl is-active --quiet docker 2>/dev/null; then
       run systemctl restart docker
     fi
+    ok "Docker is configured to use the NVIDIA runtime"
+  else
+    warn "Docker is not installed or not reachable yet. The docker phase will finish GPU wiring."
+  fi
+}
+
+phase_nvidia() {
+  CURRENT_PHASE="nvidia"
+  header "2. NVIDIA driver + container toolkit"
+  local just_installed=0
+  phase_intro "NVIDIA" \
+    "This step installs the graphics driver for the GTX 1660 Ti so Plex and FileFlows can use the GPU." \
+    "Ubuntu's ubuntu-drivers tool picks the right package. You should not download an NVIDIA .run file." \
+    "After the packages install, Linux almost always needs a reboot before nvidia-smi works. That is normal." \
+    "If Secure Boot is on, you may see a blue 'Enroll MOK' screen once after reboot — that is Ubuntu asking the firmware to trust the driver." \
+    "When this step says to reboot, do that, then run the exact command it prints (do not skip it)."
+  need_root
+  ensure_base_packages 0
+  if ((DRY_RUN)); then
+    info "[dry-run] would install linux-headers, ubuntu-drivers autoinstall, nvidia-container-toolkit,"
+    info "[dry-run] nvidia-ctk runtime configure --runtime=docker, then docker run --rm --gpus all ${NVIDIA_TEST_IMAGE} nvidia-smi"
+    info "[dry-run] would pause with a reboot/MOK explanation if nvidia-smi was not live yet"
+    phase_pass nvidia
+    return 0
+  fi
+  if ! command -v lspci >/dev/null 2>&1; then
+    phase_fail nvidia "lspci is missing (package pciutils). Run: $(next_phase_command preflight)"
+  fi
+  if ! lspci | grep -qi nvidia; then
+    phase_fail nvidia "No NVIDIA GPU visible to lspci. This stack expects a GTX 1660 Ti. Power off, reseat the card, or check the BIOS has the GPU enabled."
+  fi
+  ok "NVIDIA PCI device visible"
+  nvidia_install_kernel_headers
+
+  if nvidia_smi_ok; then
+    ok "nvidia-smi already works on the host (driver is loaded)"
+    nvidia-smi || true
+    nvidia_clear_reboot_mark
+  else
+    if ! nvidia_driver_packages_present; then
+      info "Installing the Ubuntu-recommended NVIDIA driver (GTX 1660 Ti / Turing: proprietary or -open both work)"
+      ubuntu-drivers list || true
+      if ! ubuntu-drivers autoinstall; then
+        die "ubuntu-drivers autoinstall failed. See the apt messages above, then re-run: $(next_phase_command nvidia)"
+      fi
+      just_installed=1
+      nvidia_write_reboot_mark
+    else
+      ok "NVIDIA driver packages are already installed"
+    fi
+
+    if nvidia_smi_ok; then
+      ok "Host nvidia-smi"
+      nvidia-smi || true
+      nvidia_clear_reboot_mark
+    elif ((just_installed)) || nvidia_same_boot_as_mark || [[ -f /var/run/reboot-required ]] || [[ ! -f "${NVIDIA_REBOOT_MARK}" ]]; then
+      # Same boot as the install (or first time we see packages with no live driver): planned reboot.
+      nvidia_print_reboot_needed
+    else
+      nvidia_print_load_failed
+    fi
   fi
 
-  if command -v docker >/dev/null 2>&1; then
-    info "GPU test container: ${NVIDIA_TEST_IMAGE}"
-    if ((DRY_RUN)); then
-      info "[dry-run] docker run --rm --gpus all ${NVIDIA_TEST_IMAGE} nvidia-smi"
+  nvidia_install_toolkit
+
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    info "GPU test container: ${NVIDIA_TEST_IMAGE} (downloads a small NVIDIA CUDA image; first time can take a few minutes)"
+    if docker run --rm --gpus all "${NVIDIA_TEST_IMAGE}" nvidia-smi; then
+      ok "nvidia-smi inside a container"
     else
-      if docker run --rm --gpus all "${NVIDIA_TEST_IMAGE}" nvidia-smi; then
-        ok "nvidia-smi inside a container"
-      else
-        phase_fail nvidia "Container GPU test failed. Is the toolkit configured and docker restarted?"
-      fi
+      phase_fail nvidia "The GPU works on the host, but a Docker container could not see it. Re-run --phase docker then this nvidia step. Check /etc/docker/daemon.json contains the nvidia runtime."
     fi
   else
-    warn "Docker is not installed yet. Re-run this phase after --phase docker to test a GPU container."
+    warn "Docker is not installed yet. GPU-in-container test waits until --phase docker. Host nvidia-smi already passed."
   fi
   phase_pass nvidia
 }
@@ -568,18 +737,28 @@ ensure_docker_group_user() {
     if session_has_gid "${docker_gid}"; then
       ok "docker group is already active in this session (no re-login needed)"
     else
-      warn "User ${invoker} is in the docker group, but it is not active in this session."
-      warn "sudo docker still works. For passwordless docker: log out/in, or run: newgrp docker"
+      warn "User ${invoker} is in the docker group, but this login session does not have it yet."
+      warn "sudo docker still works. To use docker without sudo: log out and back in, or run: newgrp docker"
+      warn "(newgrp docker starts a new shell that already has Docker permission. It is not a second install.)"
     fi
     return 0
   fi
   run usermod -aG docker "${invoker}"
-  warn "User ${invoker} added to docker group (log out/in or newgrp docker for it to apply). sudo docker still works."
+  warn "Added ${invoker} to the docker group (permission to talk to Docker without sudo)."
+  warn "That extra permission is not in this SSH session yet. sudo ./setup.sh still works."
+  warn "Later, log out and back in, or run: newgrp docker"
 }
 
 phase_docker() {
+  CURRENT_PHASE="docker"
   header "3. Docker Engine + Compose plugin"
+  phase_intro "Docker" \
+    "Docker is the program that runs each media app in its own container (isolated mini-computer)." \
+    "This step installs Docker Engine from Docker's own Ubuntu repository — not the Snap store (Snap Docker breaks bind mounts and the GPU)." \
+    "You will still use sudo ./setup.sh later; that always works. Being in the 'docker' group only matters if you want to type docker without sudo." \
+    "If the script adds your user to the docker group, that permission applies after you log out and back in (or run: newgrp docker — a new shell with the extra group)."
   need_root
+  ensure_base_packages 0
   local snap_pkg=0 snap_path=0 engine_ok=0 compose_ok=0
 
   if docker_snap_pkg_present; then
@@ -630,8 +809,11 @@ phase_docker() {
     else
       phase_fail docker "docker daemon is not reachable (docker info failed)"
     fi
-    docker run --rm hello-world >/dev/null
-    ok "hello-world"
+    if docker run --rm hello-world >/dev/null; then
+      ok "hello-world"
+    else
+      phase_fail docker "The hello-world test container failed. Docker is installed but could not pull or run an image (network, or the daemon is unhappy). Re-run: $(next_phase_command docker)"
+    fi
   fi
 
   if ((DRY_RUN)); then
@@ -671,6 +853,8 @@ phase_docker() {
 select_disk() {
   local role="$1"
   local choice
+  info "Pick a stable /dev/disk/by-id/... path for ${role} (not /dev/sda — those letters can swap after reboot)."
+  info "by-id is a nickname Ubuntu keeps for the same physical disk every boot."
   info "Available disk IDs (disks and partitions):"
   local id
   for id in /dev/disk/by-id/*; do
@@ -963,8 +1147,7 @@ scratch_mount_and_verify() {
     info "[dry-run] mount ${mountpoint}, assert not rootfs, write-test, sentinel ${token}"
     return 0
   fi
-  systemctl daemon-reload
-  mount "${mountpoint}"
+  mount_fstab_target "${mountpoint}"
   assert_not_rootfs "${mountpoint}"
   local f h
   f="${mountpoint}/.write-test"
@@ -1043,8 +1226,16 @@ PY
 }
 
 phase_scratch() {
+  CURRENT_PHASE="scratch"
   header "4. Scratch disks"
+  phase_intro "Scratch disks" \
+    "The two SATA SSDs are fast workspace disks (in-progress downloads, Plex transcode, FileFlows temp). Your movies stay on the NAS." \
+    "You will paste two /dev/disk/by-id/... paths (stable names). Do not pick the NVMe that holds Ubuntu." \
+    "If a disk already has a filesystem, the default is to keep it. Formatting happens only if you type ERASE-SCRATCH-DISKS." \
+    "The script writes /etc/fstab (Ubuntu's 'attach these disks at boot' list) by UUID, without nofail." \
+    "nofail would mean 'if the SSD is missing, boot anyway' — then Docker could silently write onto the main NVMe. We do not want that."
   need_root
+  ensure_base_packages 0
   load_env
   local d1 d2 uuid1 uuid2 fs1 fs2 action1 action2 sel1 sel2
 
@@ -1156,11 +1347,59 @@ write_scratch_dropin() {
   ok "docker.service requires scratch + media mounts"
 }
 
+ensure_nfs_fstab() {
+  local nas_ip="$1" nas_export="$2" mountpoint="$3"
+  local line
+  line="${nas_ip}:${nas_export} ${mountpoint} nfs vers=4.0,rw,_netdev,hard,timeo=600,retrans=2,noatime,rsize=1048576,wsize=1048576,x-systemd.after=network-online.target,x-systemd.requires=network-online.target 0 0"
+  if ((DRY_RUN)); then
+    info "[dry-run] fstab: ${line}"
+    return 0
+  fi
+  python3 - "${mountpoint}" "${line}" <<'PY'
+import pathlib, sys
+
+mountpoint, line = sys.argv[1], sys.argv[2]
+path = pathlib.Path("/etc/fstab")
+raw = path.read_text() if path.exists() else ""
+out, found, action = [], False, "ADD"
+for orig in raw.splitlines():
+    stripped = orig.split("#", 1)[0].strip()
+    if not stripped:
+        out.append(orig)
+        continue
+    parts = stripped.split()
+    if len(parts) >= 2 and parts[1] == mountpoint:
+        found = True
+        if orig.strip() == line:
+            action = "KEEP"
+            out.append(orig)
+        else:
+            action = "REPLACE"
+            out.append(line)
+    else:
+        out.append(orig)
+if not found:
+    out.append(line)
+    action = "ADD"
+if action != "KEEP":
+    path.write_text("\n".join(out) + "\n")
+print(action)
+PY
+}
+
 # --- 5. nfs -----------------------------------------------------------------
 phase_nfs() {
+  CURRENT_PHASE="nfs"
   header "5. NFS (Synology NFSv4.0)"
+  local nas_ip nas_export nfs_domain fstab_action t i1 i2
+  phase_intro "NFS" \
+    "NFS is how this Ubuntu box uses a folder on the Synology NAS as if it were a local disk." \
+    "You will type the NAS IP (no default — look in the Synology UI or your router), the share path (often /volume1/media), and the NFSv4 domain." \
+    "The NFSv4 domain is a short name that must match DSM: Control Panel → File Services → NFS → Advanced Settings. Typical value: localdomain." \
+    "idmapd is the helper that maps user names over NFS; we set Domain= in /etc/idmapd.conf to match the NAS." \
+    "On Ubuntu 26.04 that file may live as a template until we create /etc/idmapd.conf — the script handles that."
   need_root
-  local nas_ip nas_export nfs_domain
+  ensure_base_packages 0
   if ((DRY_RUN)); then
     info "[dry-run] would prompt for NAS IP (blank default), set idmapd Domain, mount vers=4.0, test read/write/hardlink"
     phase_pass nfs
@@ -1168,9 +1407,10 @@ phase_nfs() {
   fi
   run apt-get install -y nfs-common
   load_env
+  info "Type the Synology's LAN IP, like 192.168.1.10 — not a website URL. Leave nothing blank."
   read_value "Synology IP address (no default)" nas_ip "${NAS_IP:-}"
   if [[ -z "${nas_ip}" ]]; then
-    die "NAS IP is required"
+    die "NAS IP is required. Re-run: $(next_phase_command nfs)"
   fi
   read_value "Export path (example /volume1/media)" nas_export "${NAS_EXPORT:-/volume1/media}"
   read_value "NFSv4 domain (must match DSM Control Panel > File Services > NFS > Advanced Settings)" nfs_domain "${NFS_DOMAIN:-localdomain}"
@@ -1178,62 +1418,54 @@ phase_nfs() {
   env_set NAS_EXPORT "${nas_export}"
   env_set NFS_DOMAIN "${nfs_domain}"
 
-  if ((DRY_RUN)); then
-    info "[dry-run] set Domain = ${nfs_domain} in /etc/idmapd.conf"
-    info "[dry-run] mount ${nas_ip}:${nas_export} -> ${MEDIA_ROOT} vers=4.0"
+  ensure_idmapd_domain "${nfs_domain}"
+  systemctl enable --now nfs-idmapd.service 2>/dev/null || systemctl start nfs-idmapd.service 2>/dev/null || \
+    systemctl enable --now nfs-client.target 2>/dev/null || true
+  mkdir -p "${MEDIA_ROOT}"
+  fstab_action="$(ensure_nfs_fstab "${nas_ip}" "${nas_export}" "${MEDIA_ROOT}")"
+  case "${fstab_action}" in
+    KEEP) ok "fstab already has ${MEDIA_ROOT} for this NAS export" ;;
+    REPLACE) ok "fstab updated ${MEDIA_ROOT} to ${nas_ip}:${nas_export}" ;;
+    ADD) ok "fstab added ${MEDIA_ROOT} (NFS attach-at-boot line)" ;;
+    *) warn "fstab helper returned: ${fstab_action}" ;;
+  esac
+  mount_fstab_target "${MEDIA_ROOT}"
+  findmnt "${MEDIA_ROOT}" || true
+  if findmnt -n -o OPTIONS --target "${MEDIA_ROOT}" 2>/dev/null | grep -Eq 'vers=4(\.0)?|nfsvers=4'; then
+    ok "NFSv4 mount"
   else
-    if grep -q '^Domain' /etc/idmapd.conf 2>/dev/null; then
-      sed -i "s/^Domain.*/Domain = ${nfs_domain}/" /etc/idmapd.conf
-    else
-      if grep -q '^\[General\]' /etc/idmapd.conf; then
-        sed -i "/^\[General\]/a Domain = ${nfs_domain}" /etc/idmapd.conf
-      else
-        printf '[General]\nDomain = %s\n' "${nfs_domain}" >>/etc/idmapd.conf
-      fi
-    fi
-    systemctl enable --now nfs-idmapd.service 2>/dev/null || systemctl enable --now nfs-client.target || true
-    mkdir -p "${MEDIA_ROOT}"
-    local fstab_line
-    fstab_line="${nas_ip}:${nas_export} ${MEDIA_ROOT} nfs vers=4.0,rw,_netdev,hard,timeo=600,retrans=2,noatime,rsize=1048576,wsize=1048576,x-systemd.after=network-online.target,x-systemd.requires=network-online.target 0 0"
-    if grep -q " ${MEDIA_ROOT} " /etc/fstab; then
-      ok "fstab already has ${MEDIA_ROOT}"
-    else
-      printf '%s\n' "${fstab_line}" >>/etc/fstab
-    fi
-    systemctl daemon-reload
-    mount "${MEDIA_ROOT}"
-    findmnt "${MEDIA_ROOT}"
-    if ! findmnt -n -o OPTIONS --target "${MEDIA_ROOT}" | grep -q 'vers=4.0'; then
-      warn "Mount options do not show vers=4.0; check findmnt output above"
-    else
-      ok "NFSv4.0 mount"
-    fi
-    local t="${MEDIA_ROOT}/.media-stack-nfs-test"
-    echo "nfs-write-test" >"${t}"
-    grep -qx "nfs-write-test" "${t}" || die "NFS write/read failed"
-    ln "${t}" "${t}.hl"
-    local i1 i2
-    i1="$(stat -c '%i' "${t}")"
-    i2="$(stat -c '%i' "${t}.hl")"
-    if [[ "${i1}" != "${i2}" ]]; then
-      die "Hardlink test failed (inodes ${i1} vs ${i2}). Imports would copy instead of hardlink."
-    fi
-    rm -f "${t}" "${t}.hl"
-    ok "NFS read, write, and hardlink"
+    warn "Mount options do not clearly show NFSv4.0; check findmnt output above"
   fi
+  t="${MEDIA_ROOT}/.media-stack-nfs-test"
+  rm -f "${t}" "${t}.hl"
+  echo "nfs-write-test" >"${t}" || die "Could not write to ${MEDIA_ROOT}. Check Synology NFS permissions (AUTH_SYS, no squashing) and that the share is exported to this IP."
+  grep -qx "nfs-write-test" "${t}" || die "NFS write/read failed"
+  ln "${t}" "${t}.hl" || die "Hardlink failed on NFS. Sonarr/Radarr would copy instead of hardlink. Check the Synology share allows hard links."
+  i1="$(stat -c '%i' "${t}")"
+  i2="$(stat -c '%i' "${t}.hl")"
+  if [[ "${i1}" != "${i2}" ]]; then
+    die "Hardlink test failed (inodes ${i1} vs ${i2}). Imports would copy instead of hardlink."
+  fi
+  rm -f "${t}" "${t}.hl"
+  ok "NFS read, write, and hardlink"
   write_scratch_dropin
   phase_pass nfs
 }
 
 # --- 6. folders -------------------------------------------------------------
 phase_folders() {
+  CURRENT_PHASE="folders"
   header "6. Folders and permissions"
   need_root
   load_env
+  phase_intro "Folders" \
+    "PUID and PGID are just numbers: the user ID and group ID of the media account on the Synology." \
+    "On the NAS, open SSH/Terminal and type: id YOUR_MEDIA_USERNAME  — use uid= for PUID and gid= for PGID." \
+    "Those numbers must match on Ubuntu and the NAS so file ownership is the same person." \
+    "Synology ignores custom permissions for UIDs 0–1023 (system accounts). Do not use 1000:1000 against this NAS." \
+    "Defaults 1026:65536 are only a typical first extra DSM user + first local group. Prefer the real id output." \
+    "https://kb.synology.com/en-us/DSM/tutorial/UID_GID_reserved_by_Synology"
   info "Match PUID/PGID to the Synology media user. On the NAS run: id <media user>"
-  info "DSM treats UIDs 0-1023 as system accounts (custom permissions ignored)."
-  info "https://kb.synology.com/en-us/DSM/tutorial/UID_GID_reserved_by_Synology"
-  info "Defaults 1026:65536 are only typical first extra user + first local group."
   if ((DRY_RUN)); then
     info "[dry-run] would prompt for PUID/PGID/MEDIA_USER (default ${PUID}:${PGID} ${MEDIA_USER})"
     info "[dry-run] would create that account, lowercase movies/tv/usenet tree, chown, scratch sentinels"
@@ -1266,9 +1498,20 @@ phase_folders() {
       run groupadd -g "${PGID}" "${MEDIA_GROUP}"
     fi
   else
+    local existing_gid
+    existing_gid="$(getent group "${MEDIA_GROUP}" | cut -d: -f3)"
+    if [[ "${existing_gid}" != "${PGID}" ]]; then
+      die "Group ${MEDIA_GROUP} already exists as GID ${existing_gid}, but PGID is ${PGID}. Pick a different Linux group name, or use PGID ${existing_gid} if that is the NAS group."
+    fi
     ok "group ${MEDIA_GROUP} exists"
   fi
+  if ! getent group "${PGID}" >/dev/null; then
+    die "GID ${PGID} does not exist after group setup. Re-run this phase or create the group by hand."
+  fi
   if ! id -u "${MEDIA_USER}" >/dev/null 2>&1; then
+    if getent passwd "${PUID}" >/dev/null; then
+      die "UID ${PUID} is already used by $(getent passwd "${PUID}" | cut -d: -f1). Choose that account name, or pick a free PUID."
+    fi
     run useradd -M -s /usr/sbin/nologin -u "${PUID}" -g "${PGID}" "${MEDIA_USER}"
   else
     ok "user ${MEDIA_USER} exists ($(id "${MEDIA_USER}"))"
@@ -1282,10 +1525,10 @@ phase_folders() {
   info "Match this UID:GID on the Synology user (AUTH_SYS). DSM local users are 1024-20000; UIDs 0-1023 are system accounts."
 
   if ! is_mount "${MEDIA_ROOT}"; then
-    die "${MEDIA_ROOT} is not mounted"
+    die "${MEDIA_ROOT} is not mounted. Finish NFS first: $(next_phase_command nfs)"
   fi
   if ! is_mount "${SCRATCH_INCOMPLETE}" || ! is_mount "${SCRATCH_TEMP}"; then
-    die "Scratch mounts missing"
+    die "Scratch disks are not attached. Finish scratch first: $(next_phase_command scratch)"
   fi
   assert_not_rootfs "${SCRATCH_INCOMPLETE}"
   assert_not_rootfs "${SCRATCH_TEMP}"
@@ -1337,8 +1580,14 @@ phase_folders() {
 
 # --- 7. secrets -------------------------------------------------------------
 phase_secrets() {
+  CURRENT_PHASE="secrets"
   header "7. Secrets (.env mode 600)"
+  need_root
   load_env
+  phase_intro "Secrets" \
+    "This writes passwords and tokens into .env in this folder. The file is mode 600 (only root can read it)." \
+    "Typing is hidden for secrets (you will not see dots). Press Enter on a blank Plex claim if you will paste it later." \
+    "A Plex claim token from https://plex.tv/claim expires in about four minutes — get it immediately before you start Plex, or leave it blank."
   if ((DRY_RUN)); then
     info "[dry-run] would prompt with read -s and write .env mode 600 (secrets not logged)"
     phase_pass secrets
@@ -1425,8 +1674,14 @@ start_one() {
 }
 
 phase_containers() {
+  CURRENT_PHASE="containers"
   header "8. Containers (one at a time)"
+  need_root
   load_env
+  phase_intro "Containers" \
+    "This downloads the app images and starts them one at a time (SABnzbd, Prowlarr, Sonarr, Radarr, Bazarr, Recyclarr, FileFlows, Plex, Seerr)." \
+    "First start can take several minutes on a slow link. The script waits until each app answers HTTP." \
+    "You must run this with sudo so Docker and the private .env file are reachable."
   if ((DRY_RUN)); then
     info "[dry-run] would start sabnzbd, prowlarr, sonarr, radarr, bazarr, recyclarr, fileflows, plex, seerr"
     info "[dry-run] would wait for healthchecks and wire APIs (keys never logged)"
@@ -1435,10 +1690,10 @@ phase_containers() {
     return 0
   fi
   if [[ ! -f "${ENV_FILE}" ]]; then
-    die "Run --phase secrets first"
+    die "No .env file yet. Run: $(next_phase_command secrets)"
   fi
   if ! is_mount "${MEDIA_ROOT}" || ! is_mount "${SCRATCH_INCOMPLETE}" || ! is_mount "${SCRATCH_TEMP}"; then
-    die "Mounts missing; run nfs and scratch phases"
+    die "Library or scratch disks are not attached. Run: $(next_phase_command scratch) and $(next_phase_command nfs)"
   fi
   assert_not_rootfs "${SCRATCH_INCOMPLETE}"
   assert_not_rootfs "${SCRATCH_TEMP}"
@@ -1527,8 +1782,11 @@ phase_containers() {
 
 # --- 9. summary -------------------------------------------------------------
 phase_summary() {
+  CURRENT_PHASE="summary"
   header "9. Summary"
   load_env
+  phase_intro "Summary" \
+    "This only prints LAN web addresses and re-checks mounts and HTTP. It does not change the system."
   local ip
   ip="$(host_ip)"
   if ((DRY_RUN)); then
@@ -1599,8 +1857,23 @@ EOF
   phase_pass summary
 }
 
+next_after() {
+  case "$1" in
+    preflight) printf '%s' nvidia ;;
+    nvidia) printf '%s' docker ;;
+    docker) printf '%s' scratch ;;
+    scratch) printf '%s' nfs ;;
+    nfs) printf '%s' folders ;;
+    folders) printf '%s' secrets ;;
+    secrets) printf '%s' containers ;;
+    containers) printf '%s' summary ;;
+    *) printf '%s' "" ;;
+  esac
+}
+
 run_named_phase() {
   local name="$1"
+  local nxt
   case "${name}" in
     preflight) phase_preflight ;;
     nvidia) phase_nvidia ;;
@@ -1613,6 +1886,11 @@ run_named_phase() {
     summary) phase_summary ;;
     *) die "Unknown phase: ${name}" ;;
   esac
+  nxt="$(next_after "${name}")"
+  if [[ -n "${nxt}" ]]; then
+    info "Phase '${name}' finished. Next is '${nxt}' ($(PHASE_BLURB "${nxt}")):"
+    info "  $(next_phase_command "${nxt}")"
+  fi
 }
 
 if [[ "${PHASE}" != "all" ]]; then
