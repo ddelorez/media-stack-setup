@@ -854,25 +854,70 @@ phase_docker() {
 }
 
 # --- 4. scratch disks -------------------------------------------------------
+# Never call this (or other UI helpers) inside $(...). Prompts and lsblk must
+# stay on the terminal; the chosen path is written to the named output variable.
 select_disk() {
   local role="$1"
+  local var="$2"
   local choice
-  info "Pick a stable /dev/disk/by-id/... path for ${role} (not /dev/sda — those letters can swap after reboot)."
-  info "by-id is a nickname Ubuntu keeps for the same physical disk every boot."
-  info "Available disk IDs (disks and partitions):"
+  [[ -n "${var}" ]] || die "select_disk requires an output variable name"
+  info "Pick a stable /dev/disk/by-id/... path for ${role} (not /dev/sda — those letters can swap after reboot)." >&2
+  info "by-id is a nickname Ubuntu keeps for the same physical disk every boot." >&2
+  info "Available disk IDs (disks and partitions):" >&2
   local id
   for id in /dev/disk/by-id/*; do
     [[ -e "${id}" ]] || continue
-    printf '  %s -> %s\n' "${id}" "$(readlink -f "${id}" 2>/dev/null || true)"
+    printf '  %s -> %s\n' "${id}" "$(readlink -f "${id}" 2>/dev/null || true)" >&2
   done
-  echo
-  lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,TRAN,MODEL,SERIAL
-  echo
+  echo >&2
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,TRAN,MODEL,SERIAL >&2
+  echo >&2
   read_value "Stable /dev/disk/by-id path for ${role} (disk or partition)" choice ""
+  if [[ -z "${choice}" ]]; then
+    die "No disk path entered for ${role}"
+  fi
+  if [[ "${choice}" == *$'\n'* ]]; then
+    die "Disk path for ${role} must be a single line"
+  fi
   if [[ ! -e "${choice}" && ${DRY_RUN} -eq 0 ]]; then
     die "Not a device: ${choice}"
   fi
-  printf '%s' "${choice}"
+  printf -v "${var}" '%s' "${choice}"
+}
+
+# Canonical path for comparing two disk picks. Empty / multiline specs are invalid.
+scratch_canonical_path() {
+  local spec="$1"
+  local resolved
+  if [[ -z "${spec}" || "${spec}" == *$'\n'* ]]; then
+    printf '%s' ""
+    return 0
+  fi
+  resolved="$(readlink -f "${spec}" 2>/dev/null || true)"
+  if [[ -n "${resolved}" ]]; then
+    printf '%s' "${resolved}"
+  else
+    printf '%s' "${spec}"
+  fi
+}
+
+scratch_require_distinct_disks() {
+  local a="$1" b="$2"
+  local ra rb
+  if [[ -z "${a}" || -z "${b}" ]]; then
+    die "Both disk paths are required"
+  fi
+  if [[ "${a}" == *$'\n'* || "${b}" == *$'\n'* ]]; then
+    die "Disk paths must be a single line each (UI text was captured instead of a device path)"
+  fi
+  if [[ "${a}" == "${b}" ]]; then
+    die "Pick two different disks"
+  fi
+  ra="$(scratch_canonical_path "${a}")"
+  rb="$(scratch_canonical_path "${b}")"
+  if [[ -z "${ra}" || -z "${rb}" || "${ra}" == "${rb}" ]]; then
+    die "Pick two different disks"
+  fi
 }
 
 # Probe a disk or partition. Sets SCRATCH_FS_DEV, SCRATCH_FS_TYPE, SCRATCH_FS_UUID,
@@ -1283,14 +1328,9 @@ phase_scratch() {
   info "Disk 1 = SABnzbd incomplete. Disk 2 = FileFlows temp + Plex transcode."
   info "These are the two 2.5\" SATA SSDs, not the NVMe root, not RAID."
   info "If a disk already has a filesystem (whole-disk or partition, mounted or not), you can keep it."
-  d1="$(select_disk "SABnzbd incomplete (disk 1)")"
-  d2="$(select_disk "FileFlows temp + Plex transcode (disk 2)")"
-  if [[ "${d1}" == "${d2}" ]]; then
-    die "Pick two different disks"
-  fi
-  if [[ "$(readlink -f "${d1}")" == "$(readlink -f "${d2}")" ]]; then
-    die "Pick two different disks"
-  fi
+  select_disk "SABnzbd incomplete (disk 1)" d1
+  select_disk "FileFlows temp + Plex transcode (disk 2)" d2
+  scratch_require_distinct_disks "${d1}" "${d2}"
 
   prepare_scratch_disk "SABnzbd incomplete (disk 1)" "${d1}"
   action1="${PREPARE_ACTION}"
@@ -1325,7 +1365,7 @@ phase_scratch() {
     fi
   fi
 
-  if [[ "$(readlink -f "${d1}" 2>/dev/null || printf '%s' "${d1}")" == "$(readlink -f "${d2}" 2>/dev/null || printf '%s' "${d2}")" ]]; then
+  if [[ "$(scratch_canonical_path "${d1}")" == "$(scratch_canonical_path "${d2}")" ]]; then
     die "Both roles resolved to the same block device"
   fi
 
@@ -1353,13 +1393,17 @@ write_scratch_dropin() {
 
 ensure_nfs_fstab() {
   local nas_ip="$1" nas_export="$2" mountpoint="$3"
-  local line
+  local var="${4:-}"
+  local line action
   line="${nas_ip}:${nas_export} ${mountpoint} nfs vers=4.0,rw,_netdev,hard,timeo=600,retrans=2,noatime,rsize=1048576,wsize=1048576,x-systemd.after=network-online.target,x-systemd.requires=network-online.target 0 0"
   if ((DRY_RUN)); then
     info "[dry-run] fstab: ${line}"
+    if [[ -n "${var}" ]]; then
+      printf -v "${var}" '%s' "ADD"
+    fi
     return 0
   fi
-  python3 - "${mountpoint}" "${line}" <<'PY'
+  action="$(python3 - "${mountpoint}" "${line}" <<'PY'
 import pathlib, sys
 
 mountpoint, line = sys.argv[1], sys.argv[2]
@@ -1389,6 +1433,12 @@ if action != "KEEP":
     path.write_text("\n".join(out) + "\n")
 print(action)
 PY
+)"
+  if [[ -n "${var}" ]]; then
+    printf -v "${var}" '%s' "${action}"
+  else
+    printf '%s' "${action}"
+  fi
 }
 
 # --- 5. nfs -----------------------------------------------------------------
@@ -1426,7 +1476,7 @@ phase_nfs() {
   systemctl enable --now nfs-idmapd.service 2>/dev/null || systemctl start nfs-idmapd.service 2>/dev/null || \
     systemctl enable --now nfs-client.target 2>/dev/null || true
   mkdir -p "${MEDIA_ROOT}"
-  fstab_action="$(ensure_nfs_fstab "${nas_ip}" "${nas_export}" "${MEDIA_ROOT}")"
+  ensure_nfs_fstab "${nas_ip}" "${nas_export}" "${MEDIA_ROOT}" fstab_action
   case "${fstab_action}" in
     KEEP) ok "fstab already has ${MEDIA_ROOT} for this NAS export" ;;
     REPLACE) ok "fstab updated ${MEDIA_ROOT} to ${nas_ip}:${nas_export}" ;;
@@ -1897,25 +1947,27 @@ run_named_phase() {
   fi
 }
 
-if [[ "${PHASE}" != "all" ]]; then
-  run_named_phase "${PHASE}"
-  exit 0
-fi
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  if [[ "${PHASE}" != "all" ]]; then
+    run_named_phase "${PHASE}"
+    exit 0
+  fi
 
-phase_preflight
-offer_next nvidia
-phase_nvidia
-offer_next docker
-phase_docker
-offer_next scratch
-phase_scratch
-offer_next nfs
-phase_nfs
-offer_next folders
-phase_folders
-offer_next secrets
-phase_secrets
-offer_next containers
-phase_containers
-offer_next summary
-phase_summary
+  phase_preflight
+  offer_next nvidia
+  phase_nvidia
+  offer_next docker
+  phase_docker
+  offer_next scratch
+  phase_scratch
+  offer_next nfs
+  phase_nfs
+  offer_next folders
+  phase_folders
+  offer_next secrets
+  phase_secrets
+  offer_next containers
+  phase_containers
+  offer_next summary
+  phase_summary
+fi
