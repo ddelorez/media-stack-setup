@@ -67,6 +67,10 @@ info() {
   log "INFO $*"
 }
 
+# UI helpers (info/warn/ok/fail, prompts, lsblk listings) must never run inside
+# $(...). Command substitution swallows the text so the user cannot see it and
+# poisons the captured value. Return values via printf -v / a named variable.
+
 ok() {
   printf '%b%s%b\n' "${C_GREEN}" "  [ok] $*" "${C_RESET}"
   log "OK $*"
