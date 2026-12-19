@@ -411,8 +411,11 @@ if not isinstance(cf, dict):
     raise SystemExit("cloudflared service is missing")
 if cf.get("profiles") != ["tunnel"]:
     raise SystemExit(f"cloudflared must use profiles: [tunnel], got {cf.get('profiles')!r}")
-if "latest" in str(cf.get("image", "")):
-    raise SystemExit(f"cloudflared image must be pinned, got {cf.get('image')!r}")
+if cf.get("image") != "cloudflare/cloudflared:latest":
+    raise SystemExit(f"cloudflared image must be :latest, got {cf.get('image')!r}")
+rcy = data["services"].get("recyclarr") or {}
+if rcy.get("image") != "ghcr.io/recyclarr/recyclarr:9":
+    raise SystemExit(f"recyclarr must use major tag :9, got {rcy.get('image')!r}")
 cmd = cf.get("command")
 if isinstance(cmd, list):
     cmd = " ".join(str(x) for x in cmd)

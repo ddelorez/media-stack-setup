@@ -4,7 +4,7 @@ Usenet stack for a fresh Ubuntu 26.04 server (HP Omen, GTX 1660 Ti, Synology DS1
 
 Apps in one `compose.yaml`: **Plex**, **SABnzbd**, **Prowlarr**, **Sonarr**, **Radarr**, **Bazarr**, **FileFlows**, **Recyclarr**, **Seerr**.
 
-Seerr is the current merged successor to Jellyseerr/Overseerr (official image `ghcr.io/seerr-team/seerr`). Image pins and where they came from: [`docs/images.md`](docs/images.md).
+Seerr is the current merged successor to Jellyseerr/Overseerr (official image `ghcr.io/seerr-team/seerr`). Most apps track `:latest`; Recyclarr stays on major tag `:9`. Tag policy and provenance: [`docs/images.md`](docs/images.md). After the stack is up, use `sudo ./update.sh` to check registry digests and pull new images (see **Updating containers** below).
 
 ## Hardware layout
 
@@ -182,6 +182,34 @@ sudo docker compose --profile tunnel up -d cloudflared
 - FileFlows libraries/flows (and a FileFlows license if you want logins/API)
 - Bazarr languages/providers
 
+## Updating containers
+
+Images are not version-pinned (except Recyclarr `:9`). On the Omen, from this repo:
+
+```bash
+sudo ./update.sh --check              # report only; never pulls
+sudo ./update.sh                      # check, then ask before pull + up -d
+sudo ./update.sh -y                   # check, then pull + recreate without asking
+sudo ./update.sh -y sonarr radarr     # only those two services
+```
+
+What it does, in order:
+
+1. **Check.** Compare each service’s local image digest to the registry’s current digest for the compose tag (`:latest`, or `:9` for Recyclarr). Also flags a running container that is still on an older image than the local tag. Prints a table: `current`, `UPDATE AVAILABLE`, or `REGISTRY-UNREACHABLE`.
+2. **Update** (unless `--check`, or you answer `n` at the prompt). For each outdated service it appends a rollback line to `/var/log/media-stack/image-digest-history.log`, then `docker compose pull` (up to 3 tries) and `docker compose up -d` for that service. One failure does not skip the rest. **It never prunes images.**
+3. **Verify.** Waits a few seconds, then looks at `media-stack` containers for anything not cleanly `Up`, or `unhealthy` / `Restarting`.
+
+`cloudflared` is on the optional `tunnel` profile. A plain `sudo ./update.sh` includes it only if that container is already running. Name it explicitly (`sudo ./update.sh -y cloudflared`) to update it when it is stopped; that will pass `--profile tunnel` and can start it.
+
+Rollback is manual: read the last line for that service in `/var/log/media-stack/image-digest-history.log` (tab-separated: timestamp, service, image, digest, OCI version). Example:
+
+```bash
+sudo docker pull lscr.io/linuxserver/sonarr@sha256:<digest-from-the-log>
+sudo docker compose up -d sonarr
+```
+
+The first run after switching compose from pinned tags (e.g. `sonarr:4.0.20`) to `:latest` is supposed to show **UPDATE AVAILABLE** for every service that has not pulled `:latest` yet, even though the old pinned image is still running.
+
 ## Recovering from a failed phase
 
 Phases are idempotent. Re-run the failed name:
@@ -217,4 +245,5 @@ Configs live in `./config/` on the NVMe. Media on the NAS is untouched.
 - [`docs/ubuntu-install.md`](docs/ubuntu-install.md) — step 0: Ubuntu 26.04 on the Omen (ISO, BIOS, installer, 5G NIC)
 - [`docs/synology-setup.md`](docs/synology-setup.md) — DSM 7.1 NFS, user IDs, LACP (with KB URLs)
 - [`docs/network.md`](docs/network.md) — 5G NIC and 2x1G bond limits; Plex Remote Access
-- [`docs/images.md`](docs/images.md) — image tag provenance
+- [`docs/images.md`](docs/images.md) — image tag policy (`:latest`, Recyclarr `:9`)
+- [`update.sh`](update.sh) — check registry digests and pull new images (never prunes)
