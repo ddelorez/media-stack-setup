@@ -149,6 +149,22 @@ Plex: if you forward a port in the router, you **must** enable **Manually specif
 
 Remote *playback* (not just browsing) still needs Plex Pass or Remote Watch Pass as Plex documents on that same page.
 
+## Optional: Remote access via Cloudflare Tunnel (`cloudflared`)
+
+This is **opt-in**. A normal `docker compose up -d` and `setup.sh --phase containers` do **not** start `cloudflared`. Use it if you want a public hostname (typically Seerr) without opening extra inbound ports.
+
+1. In [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) create a **Cloudflared** tunnel (Networks → Tunnels). Choose Docker as the connector and copy the token from the install command (`--token …`).
+2. Put that token in `.env` as `CLOUDFLARE_TUNNEL_TOKEN=…` (mode 600). The token is only required when you enable the `tunnel` profile.
+3. Start the connector:
+
+```bash
+sudo docker compose --profile tunnel up -d cloudflared
+```
+
+4. In the tunnel’s public hostname, point the origin at a **container name on the Docker network**, for example `http://seerr:5055`. Put Cloudflare Access in front of any `*arr` or SABnzbd admin UI you expose.
+
+**Do not** send Plex video streaming through this tunnel. Keep Plex on its direct forwarded port (see above). Cloudflare’s proxy is the wrong path for large media streams, and Plex Remote Access already has its own port-forward setup.
+
 ## What the containers phase wires automatically
 
 - SABnzbd complete/incomplete paths; Usenet server if you entered it
