@@ -1764,12 +1764,26 @@ ensure_recyclarr_config() {
     return 0
   fi
   mkdir -p "${CONFIG_ROOT}/recyclarr"
-  if [[ ! -f "${CONFIG_ROOT}/recyclarr/recyclarr.yml" ]]; then
-    cp "${ROOT}/templates/recyclarr/recyclarr.yml" "${CONFIG_ROOT}/recyclarr/recyclarr.yml" || true
+  local recyc_yml="${CONFIG_ROOT}/recyclarr/recyclarr.yml"
+  if [[ -f "${recyc_yml}" ]] && grep -qE 'sonarr-quality-definition-series|replace_existing_custom_formats' "${recyc_yml}"; then
+    info "Legacy Recyclarr config detected; backing up to ${recyc_yml}.bak and installing the v9 template"
+    cp "${recyc_yml}" "${recyc_yml}.bak" || true
+    cp "${ROOT}/templates/recyclarr/recyclarr.yml" "${recyc_yml}" || true
+    if [[ -n "${PUID:-}" && -n "${PGID:-}" ]]; then
+      chown "${PUID}:${PGID}" "${recyc_yml}" "${recyc_yml}.bak" 2>/dev/null || true
+    fi
+  elif [[ ! -f "${recyc_yml}" ]]; then
+    cp "${ROOT}/templates/recyclarr/recyclarr.yml" "${recyc_yml}" || true
+    if [[ -n "${PUID:-}" && -n "${PGID:-}" ]]; then
+      chown "${PUID}:${PGID}" "${recyc_yml}" 2>/dev/null || true
+    fi
   fi
   heal_recyclarr_settings
   if [[ ! -f "${CONFIG_ROOT}/recyclarr/settings.yml" ]]; then
     cp "${ROOT}/templates/recyclarr/settings.yml" "${CONFIG_ROOT}/recyclarr/settings.yml" || true
+    if [[ -n "${PUID:-}" && -n "${PGID:-}" ]]; then
+      chown "${PUID}:${PGID}" "${CONFIG_ROOT}/recyclarr/settings.yml" 2>/dev/null || true
+    fi
   fi
 }
 

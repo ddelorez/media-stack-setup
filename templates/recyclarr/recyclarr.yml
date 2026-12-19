@@ -5,8 +5,8 @@
 #           https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#uhd-bluray-web
 #           TRaSH: "High-Quality UHD Encodes (Bluray-2160p)", typical 20-60 GB.
 #           Remux is a different profile ("Remux + WEB 2160p").
-#   Sonarr: WEB-2160p (WEBDL-2160p + WEBRip-2160p only)
-#           include templates sonarr-v4-*-web-2160p
+#   Sonarr: WEB-2160p (WEBDL-2160p + WEBRip-2160p) plus WEB-1080p
+#           quality_definition type series; quality_profiles trash_ids from TRaSH.
 #
 # HD profiles are also synced so 1080p libraries can use them without a second Recyclarr file.
 # trash_ids: https://recyclarr.dev/reference/config-examples/
@@ -16,7 +16,6 @@ radarr:
     base_url: http://radarr:7878
     api_key: !secret radarr_api_key
     delete_old_custom_formats: true
-    replace_existing_custom_formats: true
     quality_definition:
       type: movie
     quality_profiles:
@@ -32,10 +31,12 @@ sonarr:
     base_url: http://sonarr:8989
     api_key: !secret sonarr_api_key
     delete_old_custom_formats: true
-    replace_existing_custom_formats: true
-    include:
-      - template: sonarr-quality-definition-series
-      - template: sonarr-v4-quality-profile-web-2160p
-      - template: sonarr-v4-custom-formats-web-2160p
-      - template: sonarr-v4-quality-profile-web-1080p
-      - template: sonarr-v4-custom-formats-web-1080p
+    quality_definition:
+      type: series
+    quality_profiles:
+      - trash_id: d1498e7d189fbe6c7110ceaabb7473e6 # WEB-2160p
+        reset_unmatched_scores:
+          enabled: true
+      - trash_id: 72dae194fc92bf828f32cde7744e51a1 # WEB-1080p
+        reset_unmatched_scores:
+          enabled: true
