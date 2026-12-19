@@ -176,8 +176,98 @@ read_seerr_key() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("main",{}).get("apiKey",""))' "${cfg}" 2>/dev/null
 }
 
+# POST /api so secrets stay in the body, not the URL. Prints the JSON body on 2xx.
+# Remaining args are extra curl flags (typically --data-urlencode KEY=VAL).
+# Does not print the response on failure (bodies can include config).
+sab_api() {
+  local api_base="$1" apikey="$2"
+  shift 2
+  local tmp code
+  tmp="$(mktemp)"
+  code="$(curl -sS -o "${tmp}" -w "%{http_code}" --max-time 30 \
+    "${api_base}/api" \
+    --data-urlencode "apikey=${apikey}" \
+    --data-urlencode "output=json" \
+    "$@" || true)"
+  if [[ "${code}" =~ ^2[0-9][0-9]$ ]]; then
+    cat "${tmp}"
+    rm -f "${tmp}"
+    return 0
+  fi
+  rm -f "${tmp}"
+  printf '%s\n' "SABnzbd API HTTP ${code:-000}" >&2
+  return 1
+}
+
+# Print leftover bogus server names (one per line) from get_config JSON.
+# Only the literal names created by the old keyword=host/port/... bug, and only
+# when the server has an empty or missing host (never a real provider).
+sab_bogus_server_names_from_json() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+
+bogus = ("connections", "enable", "host", "password", "port", "ssl", "username")
+path = sys.argv[1]
+try:
+    raw = open(path, encoding="utf-8", errors="replace").read()
+    data = json.loads(raw) if raw.strip() else {}
+except (OSError, json.JSONDecodeError):
+    raise SystemExit(0)
+
+servers = []
+if isinstance(data, list):
+    servers = data
+elif isinstance(data, dict):
+    cfg = data.get("config", data)
+    if isinstance(cfg, dict):
+        maybe = cfg.get("servers", [])
+        servers = maybe if isinstance(maybe, list) else []
+    elif isinstance(cfg, list):
+        servers = cfg
+
+for item in servers:
+    if not isinstance(item, dict):
+        continue
+    name = item.get("name")
+    if name not in bogus:
+        continue
+    host = item.get("host")
+    if host is None or str(host).strip() == "":
+        print(name)
+PY
+}
+
+# Remove empty-host servers left by older wire.sh (keyword treated as server name).
+heal_bogus_sabnzbd_servers() {
+  local api_base="$1" apikey="$2"
+  local tmp names name
+  tmp="$(mktemp)"
+  if ! sab_api "${api_base}" "${apikey}" \
+    --data-urlencode "mode=get_config" \
+    --data-urlencode "section=servers" >"${tmp}"; then
+    rm -f "${tmp}"
+    warn "Could not list SABnzbd servers for leftover cleanup"
+    return 0
+  fi
+  names="$(sab_bogus_server_names_from_json "${tmp}")"
+  rm -f "${tmp}"
+  [[ -n "${names}" ]] || return 0
+  while IFS= read -r name; do
+    [[ -n "${name}" ]] || continue
+    if sab_api "${api_base}" "${apikey}" \
+      --data-urlencode "mode=del_config" \
+      --data-urlencode "section=servers" \
+      --data-urlencode "keyword=${name}" >/dev/null; then
+      ok "Removed leftover bogus SABnzbd server named ${name}"
+    else
+      warn "Could not remove leftover SABnzbd server named ${name}"
+    fi
+  done <<<"${names}"
+}
+
 wire_sabnzbd() {
-  local key host existing lan short fqdn whitelist
+  local key host existing lan short fqdn whitelist server_name
   key="$(read_sab_key || true)"
   if [[ -z "${key}" ]]; then
     warn "SABnzbd API key not in config yet"
@@ -193,14 +283,13 @@ wire_sabnzbd() {
   short="$(hostname -s 2>/dev/null || true)"
   fqdn="$(hostname -f 2>/dev/null || true)"
   whitelist="$(merge_host_whitelist "${existing}" "sabnzbd" "localhost" "127.0.0.1" "${lan:-}" "${short:-}" "${fqdn:-}")"
-  curl -fsS -G "${host}/api" \
+  sab_api "${host}" "${key}" \
     --data-urlencode "mode=set_config" \
     --data-urlencode "section=misc" \
     --data-urlencode "keyword=host_whitelist" \
-    --data-urlencode "value=${whitelist}" \
-    --data-urlencode "apikey=${key}" >/dev/null || return 1
-  if ! curl -fsS -o /dev/null -H "Host: sabnzbd" \
-    "${host}/api?mode=version&apikey=${key}"; then
+    --data-urlencode "value=${whitelist}" >/dev/null || return 1
+  if ! sab_api "${host}" "${key}" -H "Host: sabnzbd" \
+    --data-urlencode "mode=version" >/dev/null; then
     warn "SABnzbd still rejects Host: sabnzbd; writing host_whitelist to sabnzbd.ini and restarting"
     local ini="${CONFIG_ROOT}/sabnzbd/sabnzbd.ini"
     if [[ -f "${ini}" ]]; then
@@ -223,64 +312,47 @@ PY
     fi
     docker restart sabnzbd >/dev/null || return 1
     wait_healthy sabnzbd 120 || return 1
-    curl -fsS -o /dev/null -H "Host: sabnzbd" \
-      "${host}/api?mode=version&apikey=${key}" || return 1
+    sab_api "${host}" "${key}" -H "Host: sabnzbd" \
+      --data-urlencode "mode=version" >/dev/null || return 1
   fi
   ok "SABnzbd host_whitelist includes sabnzbd and LAN hostnames"
-  curl -fsS "${host}/api?mode=set_config&section=misc&keyword=complete_dir&value=/data/usenet/complete&apikey=${key}" >/dev/null || return 1
-  curl -fsS "${host}/api?mode=set_config&section=misc&keyword=download_dir&value=/incomplete&apikey=${key}" >/dev/null || return 1
-  curl -fsS "${host}/api?mode=set_config&section=misc&keyword=nzb_backup_dir&value=/data/usenet/watch&apikey=${key}" >/dev/null || true
-  curl -fsS "${host}/api?mode=set_config&section=misc&keyword=permissions&value=775&apikey=${key}" >/dev/null || true
+  sab_api "${host}" "${key}" \
+    --data-urlencode "mode=set_config" \
+    --data-urlencode "section=misc" \
+    --data-urlencode "keyword=complete_dir" \
+    --data-urlencode "value=/data/usenet/complete" >/dev/null || return 1
+  sab_api "${host}" "${key}" \
+    --data-urlencode "mode=set_config" \
+    --data-urlencode "section=misc" \
+    --data-urlencode "keyword=download_dir" \
+    --data-urlencode "value=/incomplete" >/dev/null || return 1
+  sab_api "${host}" "${key}" \
+    --data-urlencode "mode=set_config" \
+    --data-urlencode "section=misc" \
+    --data-urlencode "keyword=nzb_backup_dir" \
+    --data-urlencode "value=/data/usenet/watch" >/dev/null || true
+  sab_api "${host}" "${key}" \
+    --data-urlencode "mode=set_config" \
+    --data-urlencode "section=misc" \
+    --data-urlencode "keyword=permissions" \
+    --data-urlencode "value=775" >/dev/null || true
+  # Older wire.sh passed keyword=host/port/... which SABnzbd treats as server names.
+  heal_bogus_sabnzbd_servers "${host}" "${key}"
   if [[ -n "${SAB_SERVER_HOST:-}" ]]; then
-    curl -fsS -G "${host}/api" \
+    server_name="${SAB_SERVER_NAME:-news}"
+    # section=servers: keyword is the [[server]] name; fields are extra params.
+    sab_api "${host}" "${key}" \
       --data-urlencode "mode=set_config" \
       --data-urlencode "section=servers" \
-      --data-urlencode "name=${SAB_SERVER_NAME:-news}" \
-      --data-urlencode "keyword=host" \
-      --data-urlencode "value=${SAB_SERVER_HOST}" \
-      --data-urlencode "apikey=${key}" >/dev/null
-    curl -fsS -G "${host}/api" \
-      --data-urlencode "mode=set_config" \
-      --data-urlencode "section=servers" \
-      --data-urlencode "name=${SAB_SERVER_NAME:-news}" \
-      --data-urlencode "keyword=port" \
-      --data-urlencode "value=${SAB_SERVER_PORT:-563}" \
-      --data-urlencode "apikey=${key}" >/dev/null
-    curl -fsS -G "${host}/api" \
-      --data-urlencode "mode=set_config" \
-      --data-urlencode "section=servers" \
-      --data-urlencode "name=${SAB_SERVER_NAME:-news}" \
-      --data-urlencode "keyword=username" \
-      --data-urlencode "value=${SAB_SERVER_USERNAME:-}" \
-      --data-urlencode "apikey=${key}" >/dev/null
-    curl -fsS -G "${host}/api" \
-      --data-urlencode "mode=set_config" \
-      --data-urlencode "section=servers" \
-      --data-urlencode "name=${SAB_SERVER_NAME:-news}" \
-      --data-urlencode "keyword=password" \
-      --data-urlencode "value=${SAB_SERVER_PASSWORD:-}" \
-      --data-urlencode "apikey=${key}" >/dev/null
-    curl -fsS -G "${host}/api" \
-      --data-urlencode "mode=set_config" \
-      --data-urlencode "section=servers" \
-      --data-urlencode "name=${SAB_SERVER_NAME:-news}" \
-      --data-urlencode "keyword=connections" \
-      --data-urlencode "value=${SAB_SERVER_CONNECTIONS:-20}" \
-      --data-urlencode "apikey=${key}" >/dev/null
-    curl -fsS -G "${host}/api" \
-      --data-urlencode "mode=set_config" \
-      --data-urlencode "section=servers" \
-      --data-urlencode "name=${SAB_SERVER_NAME:-news}" \
-      --data-urlencode "keyword=ssl" \
-      --data-urlencode "value=${SAB_SERVER_SSL:-1}" \
-      --data-urlencode "apikey=${key}" >/dev/null
-    curl -fsS -G "${host}/api" \
-      --data-urlencode "mode=set_config" \
-      --data-urlencode "section=servers" \
-      --data-urlencode "name=${SAB_SERVER_NAME:-news}" \
-      --data-urlencode "keyword=enable" \
-      --data-urlencode "value=1" \
-      --data-urlencode "apikey=${key}" >/dev/null
+      --data-urlencode "keyword=${server_name}" \
+      --data-urlencode "displayname=${server_name}" \
+      --data-urlencode "host=${SAB_SERVER_HOST}" \
+      --data-urlencode "port=${SAB_SERVER_PORT:-563}" \
+      --data-urlencode "username=${SAB_SERVER_USERNAME:-}" \
+      --data-urlencode "password=${SAB_SERVER_PASSWORD:-}" \
+      --data-urlencode "connections=${SAB_SERVER_CONNECTIONS:-20}" \
+      --data-urlencode "ssl=${SAB_SERVER_SSL:-1}" \
+      --data-urlencode "enable=1" >/dev/null || return 1
     ok "Usenet server written to SABnzbd (password not logged)"
   else
     warn "No SAB_SERVER_HOST set; add the provider in the SABnzbd UI"
