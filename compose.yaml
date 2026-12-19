@@ -286,6 +286,22 @@ services:
       retries: 3
       start_period: 20s
 
+  # Opt-in only: docker compose --profile tunnel up -d cloudflared
+  # (plain `docker compose up -d` and setup.sh --phase containers skip this).
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    container_name: cloudflared
+    profiles: ["tunnel"]
+    restart: *default-restart
+    logging: *default-logging
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:-}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
 networks:
   default:
     name: media-stack

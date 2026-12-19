@@ -406,8 +406,26 @@ if hc.get("interval") != "15s":
     raise SystemExit(f"recyclarr healthcheck interval must be 15s, got {hc.get('interval')!r}")
 if hc.get("start_period") != "10s":
     raise SystemExit(f"recyclarr healthcheck start_period must be 10s, got {hc.get('start_period')!r}")
-print("compose.yaml parsed; recyclarr interval=15s start_period=10s")
+cf = data["services"].get("cloudflared")
+if not isinstance(cf, dict):
+    raise SystemExit("cloudflared service is missing")
+if cf.get("profiles") != ["tunnel"]:
+    raise SystemExit(f"cloudflared must use profiles: [tunnel], got {cf.get('profiles')!r}")
+if "latest" in str(cf.get("image", "")):
+    raise SystemExit(f"cloudflared image must be pinned, got {cf.get('image')!r}")
+cmd = cf.get("command")
+if isinstance(cmd, list):
+    cmd = " ".join(str(x) for x in cmd)
+if str(cmd).strip() != "tunnel --no-autoupdate run":
+    raise SystemExit(f"cloudflared command mismatch: {cmd!r}")
+env = cf.get("environment") or {}
+if env.get("TUNNEL_TOKEN") != "${CLOUDFLARE_TUNNEL_TOKEN:-}":
+    raise SystemExit(f"TUNNEL_TOKEN must default empty, got {env.get('TUNNEL_TOKEN')!r}")
+if "ALL" not in (cf.get("cap_drop") or []):
+    raise SystemExit("cloudflared must cap_drop ALL")
+print("compose.yaml parsed; recyclarr interval=15s start_period=10s; cloudflared profile=tunnel")
 PY
 pass "compose.yaml parses with PyYAML; recyclarr healthcheck interval 15s"
+pass "cloudflared is profile-gated and interpolates an empty TUNNEL_TOKEN"
 
 printf '\nAll phase-containers regression tests passed.\n'
