@@ -1683,6 +1683,7 @@ phase_secrets() {
   env_set SCRATCH_INCOMPLETE "${SCRATCH_INCOMPLETE}"
   env_set SCRATCH_TEMP "${SCRATCH_TEMP}"
   env_set LAN_BIND "${LAN_BIND}"
+  env_set SAB_PORT "${SAB_PORT:-8085}"
   env_set RECYCLARR_API_KEY "${recyc}"
   env_set PLEX_CLAIM "${claim}"
   env_set SAB_SERVER_NAME "${sab_name}"
@@ -1706,24 +1707,68 @@ phase_secrets() {
 start_one() {
   local service="$1"
   local url="$2"
-  info "Starting ${service}"
+  local status=""
+  info "Starting ${service} (image pull + create; first start can take several minutes)"
   if ((DRY_RUN)); then
     info "[dry-run] docker compose up -d ${service}"
     return 0
   fi
-  compose up -d "${service}"
-  if ! wait_healthy "${service}" 180; then
-    docker logs --tail 80 "${service}" || true
-    die "${service} did not become healthy"
+  # Recreates the container when compose config changed (e.g. SAB_PORT host mapping).
+  if ! compose up -d "${service}"; then
+    docker logs --tail 80 "${service}" 2>/dev/null || true
+    die "${service} failed to start (docker compose up). Check image pull, .env, and: docker logs ${service}"
+  fi
+  if wait_healthy "${service}" 300; then
+    ok "${service} container is up"
+  else
+    status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${service}" 2>/dev/null || true)"
+    docker logs --tail 80 "${service}" 2>/dev/null || true
+    warn "${service} did not become healthy (status=${status:-unknown}). Remaining apps will still start. Check: docker logs ${service}"
   fi
   if [[ -n "${url}" ]]; then
-    if wait_http "${url}" 60; then
+    if wait_http "${url}" 120; then
       ok "${service} HTTP ${url}"
     else
-      die "${service} HTTP check failed: ${url}"
+      warn "${service} HTTP check did not succeed for ${url} (401 on a keyed API path can still mean the UI is up). Remaining apps will still start."
     fi
-  else
-    ok "${service} healthy"
+  fi
+}
+
+ensure_media_library_dirs() {
+  local tv="${MEDIA_ROOT}/tv" movies="${MEDIA_ROOT}/movies"
+  if ((DRY_RUN)); then
+    info "[dry-run] mkdir -p ${tv} ${movies}"
+    return 0
+  fi
+  if [[ ! -d "${MEDIA_ROOT}" ]]; then
+    warn "${MEDIA_ROOT} is missing; Sonarr/Radarr cannot add /data/tv or /data/movies"
+    return 1
+  fi
+  if ! mkdir -p "${tv}" "${movies}"; then
+    warn "Could not create ${tv} and ${movies} (Sonarr/Radarr root-folder POST will 400)"
+    return 1
+  fi
+  if [[ -n "${PUID:-}" && -n "${PGID:-}" ]]; then
+    chown "${PUID}:${PGID}" "${tv}" "${movies}" 2>/dev/null || true
+  fi
+  if [[ ! -d "${tv}" || ! -d "${movies}" ]]; then
+    warn "Library folders ${tv} / ${movies} are still missing"
+    return 1
+  fi
+  ok "Host library folders ${tv} and ${movies} exist (container paths /data/tv /data/movies)"
+}
+
+ensure_recyclarr_config() {
+  if ((DRY_RUN)); then
+    info "[dry-run] ensure recyclarr.yml + settings.yml under ${CONFIG_ROOT}/recyclarr"
+    return 0
+  fi
+  mkdir -p "${CONFIG_ROOT}/recyclarr"
+  if [[ ! -f "${CONFIG_ROOT}/recyclarr/recyclarr.yml" ]]; then
+    cp "${ROOT}/templates/recyclarr/recyclarr.yml" "${CONFIG_ROOT}/recyclarr/recyclarr.yml" || true
+  fi
+  if [[ ! -f "${CONFIG_ROOT}/recyclarr/settings.yml" ]]; then
+    cp "${ROOT}/templates/recyclarr/settings.yml" "${CONFIG_ROOT}/recyclarr/settings.yml" || true
   fi
 }
 
@@ -1774,8 +1819,12 @@ phase_containers() {
     ok "docker compose config"
   fi
 
-  start_one sabnzbd "http://127.0.0.1:8080/api?mode=version"
-  wire_sabnzbd || warn "SABnzbd wiring incomplete"
+  ensure_media_library_dirs || true
+
+  start_one sabnzbd "http://127.0.0.1:${SAB_PORT:-8085}/api?mode=version"
+  try_wire "SABnzbd folders/server" \
+    "Set complete=/data/usenet/complete and incomplete=/incomplete in the SABnzbd UI (Settings > Folders), and add the Usenet server under Servers." \
+    wire_sabnzbd
 
   start_one prowlarr "http://127.0.0.1:9696/ping"
   start_one sonarr "http://127.0.0.1:8989/ping"
@@ -1799,46 +1848,63 @@ phase_containers() {
     info "[dry-run] wire root folders, SAB download client, Prowlarr apps"
   else
     if [[ -n "${sonarr_key}" && -n "${sab_key}" ]]; then
-      wire_root_folder "http://127.0.0.1:8989" "${sonarr_key}" "/data/tv"
-      wire_download_client "http://127.0.0.1:8989" "${sonarr_key}" "${sab_key}"
-      ok "Sonarr root folder + SABnzbd"
+      try_wire "Sonarr root folder /data/tv" \
+        "Add /data/tv in Sonarr Settings > Media Management (host path ${MEDIA_ROOT}/tv)." \
+        wire_root_folder "http://127.0.0.1:8989" "${sonarr_key}" "/data/tv"
+      try_wire "Sonarr SABnzbd download client" \
+        "Add SABnzbd in Sonarr Settings > Download Clients (host sabnzbd, port 8080, API key from SABnzbd)." \
+        wire_download_client "http://127.0.0.1:8989" "${sonarr_key}" "${sab_key}"
     else
-      warn "Could not read Sonarr/SABnzbd API keys"
+      warn "Could not read Sonarr/SABnzbd API keys; add the root folder and SABnzbd in the Sonarr UI"
     fi
     if [[ -n "${radarr_key}" && -n "${sab_key}" ]]; then
-      wire_root_folder "http://127.0.0.1:7878" "${radarr_key}" "/data/movies"
-      wire_download_client "http://127.0.0.1:7878" "${radarr_key}" "${sab_key}"
-      ok "Radarr root folder + SABnzbd"
+      try_wire "Radarr root folder /data/movies" \
+        "Add /data/movies in Radarr Settings > Media Management (host path ${MEDIA_ROOT}/movies)." \
+        wire_root_folder "http://127.0.0.1:7878" "${radarr_key}" "/data/movies"
+      try_wire "Radarr SABnzbd download client" \
+        "Add SABnzbd in Radarr Settings > Download Clients (host sabnzbd, port 8080, API key from SABnzbd)." \
+        wire_download_client "http://127.0.0.1:7878" "${radarr_key}" "${sab_key}"
+    else
+      warn "Could not read Radarr/SABnzbd API keys; add the root folder and SABnzbd in the Radarr UI"
     fi
     if [[ -n "${prow_key}" && -n "${sonarr_key}" && -n "${radarr_key}" ]]; then
-      wire_prowlarr_app "${prow_key}" "Sonarr" "Sonarr" "SonarrSettings" "http://sonarr:8989" "${sonarr_key}" "5000,5010,5020,5030,5040,5045,5050"
-      wire_prowlarr_app "${prow_key}" "Radarr" "Radarr" "RadarrSettings" "http://radarr:7878" "${radarr_key}" "2000,2010,2020,2030,2040,2045,2050,2060,2070,2080"
-      ok "Prowlarr -> Sonarr/Radarr"
+      try_wire "Prowlarr -> Sonarr" \
+        "Add Sonarr under Prowlarr Settings > Apps (URL http://sonarr:8989, full sync)." \
+        wire_prowlarr_app "${prow_key}" "Sonarr" "Sonarr" "SonarrSettings" "http://sonarr:8989" "${sonarr_key}" "5000,5010,5020,5030,5040,5045,5050"
+      try_wire "Prowlarr -> Radarr" \
+        "Add Radarr under Prowlarr Settings > Apps (URL http://radarr:7878, full sync)." \
+        wire_prowlarr_app "${prow_key}" "Radarr" "Radarr" "RadarrSettings" "http://radarr:7878" "${radarr_key}" "2000,2010,2020,2030,2040,2045,2050,2060,2070,2080"
+    else
+      warn "Could not read Prowlarr/Sonarr/Radarr API keys; add apps in the Prowlarr UI"
     fi
   fi
 
-  start_one bazarr "http://127.0.0.1:6767/api/system/health"
+  # Compose healthcheck uses / (200). /api/system/health is keyed and returns 401 on a fresh start.
+  start_one bazarr "http://127.0.0.1:6767/"
   baz_key="$(read_bazarr_key || true)"
   if [[ -n "${baz_key}" && -n "${sonarr_key}" && -n "${radarr_key}" ]]; then
-    if wire_bazarr "${baz_key}" "${sonarr_key}" "${radarr_key}"; then
-      ok "Bazarr -> Sonarr/Radarr"
-    else
-      warn "Bazarr wiring failed"
-    fi
+    try_wire "Bazarr -> Sonarr/Radarr" \
+      "Set Sonarr (sonarr:8989) and Radarr (radarr:7878) in Bazarr Settings." \
+      wire_bazarr "${baz_key}" "${sonarr_key}" "${radarr_key}"
   else
-    warn "Bazarr key not found; set Sonarr/Radarr in the UI"
+    warn "Bazarr key not found; set Sonarr/Radarr in the Bazarr UI"
   fi
 
   if [[ -n "${sonarr_key}" && -n "${radarr_key}" ]]; then
-    write_recyclarr_secrets "${sonarr_key}" "${radarr_key}"
+    write_recyclarr_secrets "${sonarr_key}" "${radarr_key}" || \
+      warn "Could not write ${CONFIG_ROOT}/recyclarr/secrets.yml"
   fi
+  ensure_recyclarr_config
+  # Recyclarr v9 is a long-running server (cron in settings.yml), not a one-shot.
   start_one recyclarr ""
   start_one fileflows "http://127.0.0.1:19200/"
   start_one plex "http://127.0.0.1:32400/identity"
   start_one seerr "http://127.0.0.1:5055/api/v1/settings/public"
   seerr_key="$(read_seerr_key || true)"
   if [[ -n "${seerr_key}" && -n "${sonarr_key}" && -n "${radarr_key}" ]]; then
-    wire_seerr_arrs "${seerr_key}" "${sonarr_key}" "${radarr_key}" || true
+    try_wire "Seerr -> Sonarr/Radarr" \
+      "Finish the Seerr wizard, then add Sonarr/Radarr in Settings, or re-run: sudo ./setup.sh --phase containers" \
+      wire_seerr_arrs "${seerr_key}" "${sonarr_key}" "${radarr_key}"
   else
     warn "Seerr Plex + admin account must be completed in the wizard"
   fi
@@ -1863,7 +1929,7 @@ phase_summary() {
   printf '\n%bLAN URLs%b (host %s)\n' "${C_BOLD}" "${C_RESET}" "${ip}"
   cat <<EOF
   Plex        http://${ip}:32400/web
-  SABnzbd     http://${ip}:8080
+  SABnzbd     http://${ip}:${SAB_PORT:-8085}
   Prowlarr    http://${ip}:9696
   Sonarr      http://${ip}:8989
   Radarr      http://${ip}:7878
@@ -1877,17 +1943,23 @@ EOF
   findmnt "${MEDIA_ROOT}" || fail "${MEDIA_ROOT} not mounted"
   findmnt "${SCRATCH_INCOMPLETE}" || fail "${SCRATCH_INCOMPLETE} not mounted"
   findmnt "${SCRATCH_TEMP}" || fail "${SCRATCH_TEMP} not mounted"
+  local src root_src
+  root_src="$(root_source)"
   if is_mount "${SCRATCH_INCOMPLETE}"; then
-    assert_not_rootfs "${SCRATCH_INCOMPLETE}" || true
-    if check_sentinel "${SCRATCH_INCOMPLETE}" "scratch-incomplete"; then
+    src="$(findmnt -n -o SOURCE --target "${SCRATCH_INCOMPLETE}" 2>/dev/null || true)"
+    if [[ -n "${src}" && -n "${root_src}" && "${src}" == "${root_src}" ]]; then
+      fail "${SCRATCH_INCOMPLETE} is on the root filesystem (${src})"
+    elif check_sentinel "${SCRATCH_INCOMPLETE}" "scratch-incomplete"; then
       ok "incomplete sentinel"
     else
       fail "incomplete sentinel"
     fi
   fi
   if is_mount "${SCRATCH_TEMP}"; then
-    assert_not_rootfs "${SCRATCH_TEMP}" || true
-    if check_sentinel "${SCRATCH_TEMP}" "scratch-temp"; then
+    src="$(findmnt -n -o SOURCE --target "${SCRATCH_TEMP}" 2>/dev/null || true)"
+    if [[ -n "${src}" && -n "${root_src}" && "${src}" == "${root_src}" ]]; then
+      fail "${SCRATCH_TEMP} is on the root filesystem (${src})"
+    elif check_sentinel "${SCRATCH_TEMP}" "scratch-temp"; then
       ok "temp sentinel"
     else
       fail "temp sentinel"
@@ -1897,14 +1969,17 @@ EOF
   info "Container health"
   if command -v docker >/dev/null 2>&1; then
     docker ps --filter "label=com.docker.compose.project=media-stack" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' || \
-      docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+      docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' || \
+      warn "docker ps failed (engine down or no containers yet)"
+  else
+    warn "docker is not on PATH; skip container list"
   fi
   echo
   info "HTTP checks"
-  local svc url
+  local svc url code
   for svc in \
     "plex|http://127.0.0.1:32400/identity" \
-    "sabnzbd|http://127.0.0.1:8080/api?mode=version" \
+    "sabnzbd|http://127.0.0.1:${SAB_PORT:-8085}/api?mode=version" \
     "prowlarr|http://127.0.0.1:9696/ping" \
     "sonarr|http://127.0.0.1:8989/ping" \
     "radarr|http://127.0.0.1:7878/ping" \
@@ -1913,10 +1988,11 @@ EOF
     "seerr|http://127.0.0.1:5055/api/v1/settings/public"; do
     url="${svc#*|}"
     svc="${svc%%|*}"
-    if curl -fsS --max-time 5 -o /dev/null "${url}"; then
-      ok "${svc} ${url}"
+    code="$(http_status "${url}" 5)"
+    if http_is_up "${code}"; then
+      ok "${svc} ${url} (${code})"
     else
-      fail "${svc} ${url}"
+      fail "${svc} ${url} (HTTP ${code})"
     fi
   done
   print_manual_steps

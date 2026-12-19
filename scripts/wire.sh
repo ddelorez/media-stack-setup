@@ -1,15 +1,82 @@
 # shellcheck shell=bash
 # API wiring helpers. Sourced from setup.sh after lib.sh and load_env.
 
+WIRE_PAYLOADS="${ROOT}/scripts/wire_payloads.py"
+
+# Replace known secrets in diagnostic text. Never print API keys from *arr bodies.
+arr_redact() {
+  local text="$1"
+  shift
+  python3 -c 'import sys
+text = sys.argv[1]
+for secret in sys.argv[2:]:
+    if secret and len(secret) >= 8:
+        text = text.replace(secret, "[redacted]")
+sys.stdout.write(text)
+' "${text}" "$@"
+}
+
+# curl without -f so a 4xx still yields status + body. Prints the response body
+# to stdout on 2xx; on error prints status + truncated body to stderr and returns 1.
+arr_request() {
+  local method="$1" base="$2" key="$3" path="$4" body="${5:-}"
+  local tmp code snippet secrets=()
+  tmp="$(mktemp)"
+  local -a curl_args=(-sS -o "${tmp}" -w "%{http_code}" --max-time 30
+    -H "X-Api-Key: ${key}" -H "Content-Type: application/json")
+  if [[ "${method}" != "GET" ]]; then
+    curl_args+=(-X "${method}" -d "${body}")
+  fi
+  code="$(curl "${curl_args[@]}" "${base}${path}" || true)"
+  if [[ "${code}" =~ ^2[0-9][0-9]$ ]]; then
+    cat "${tmp}"
+    rm -f "${tmp}"
+    return 0
+  fi
+  snippet="$(python3 -c 'import sys
+p=sys.argv[1]
+try:
+    data=open(p,"rb").read(800)
+except OSError:
+    data=b""
+text=data.decode("utf-8","replace").replace("\n"," ").replace("\r"," ")
+print(text[:500])
+' "${tmp}")"
+  secrets+=("${key}")
+  local sk
+  for sk in "${SECRET_ENV_KEYS[@]}"; do
+    secrets+=("${!sk:-}")
+  done
+  snippet="$(arr_redact "${snippet}" "${secrets[@]}")"
+  snippet="$(log_sanitize "${snippet}")"
+  printf '%s\n' "HTTP ${code:-000} ${method} ${path}: ${snippet}" >&2
+  rm -f "${tmp}"
+  return 1
+}
+
 arr_get() {
-  local base="$1" key="$2" path="$3"
-  curl -fsS -H "X-Api-Key: ${key}" "${base}${path}"
+  arr_request GET "$1" "$2" "$3"
 }
 
 arr_post() {
-  local base="$1" key="$2" path="$3" body="$4"
-  curl -fsS -X POST -H "X-Api-Key: ${key}" -H "Content-Type: application/json" \
-    -d "${body}" "${base}${path}"
+  arr_request POST "$1" "$2" "$3" "$4"
+}
+
+# Run a wire helper; log a UI fallback and never trip set -e for the caller.
+try_wire() {
+  local label="$1"
+  local hint="$2"
+  shift 2
+  if ((DRY_RUN)); then
+    info "[dry-run] ${label}"
+    return 0
+  fi
+  if "$@"; then
+    ok "${label}"
+    return 0
+  fi
+  warn "${label} failed (setup continues). ${hint}"
+  return 0
 }
 
 json_has_name() {
@@ -31,6 +98,7 @@ read_sab_key() {
 }
 
 read_bazarr_key() {
+  # linuxserver bind: ./config/bazarr -> /config; Bazarr writes /config/config/config.yaml
   local cfg="${CONFIG_ROOT}/bazarr/config/config.yaml"
   if [[ ! -f "${cfg}" ]]; then
     cfg="${CONFIG_ROOT}/bazarr/config/config.ini"
@@ -38,8 +106,16 @@ read_bazarr_key() {
   if [[ ! -f "${cfg}" ]]; then
     return 1
   fi
-  awk -F"['\"]" '/apikey:/{print $2; exit}' "${cfg}" 2>/dev/null || \
-    awk -F' = ' '/^apikey = /{print $2; exit}' "${cfg}"
+  python3 - "${cfg}" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+m = re.search(r"apikey:\s*['\"]?([^'\"\s]+)", text, re.I)
+if not m:
+    m = re.search(r"^apikey\s*=\s*(\S+)", text, re.I | re.M)
+if not m or not m.group(1).strip():
+    raise SystemExit(1)
+print(m.group(1).strip())
+PY
 }
 
 read_seerr_key() {
@@ -57,13 +133,13 @@ wire_sabnzbd() {
     warn "SABnzbd API key not in config yet"
     return 1
   fi
-  host="http://127.0.0.1:8080"
+  host="http://127.0.0.1:${SAB_PORT:-8085}"
   info "Configuring SABnzbd folders and (optional) Usenet server"
   if ((DRY_RUN)); then
     return 0
   fi
-  curl -fsS "${host}/api?mode=set_config&section=misc&keyword=complete_dir&value=/data/usenet/complete&apikey=${key}" >/dev/null
-  curl -fsS "${host}/api?mode=set_config&section=misc&keyword=download_dir&value=/incomplete&apikey=${key}" >/dev/null
+  curl -fsS "${host}/api?mode=set_config&section=misc&keyword=complete_dir&value=/data/usenet/complete&apikey=${key}" >/dev/null || return 1
+  curl -fsS "${host}/api?mode=set_config&section=misc&keyword=download_dir&value=/incomplete&apikey=${key}" >/dev/null || return 1
   curl -fsS "${host}/api?mode=set_config&section=misc&keyword=nzb_backup_dir&value=/data/usenet/watch&apikey=${key}" >/dev/null || true
   curl -fsS "${host}/api?mode=set_config&section=misc&keyword=permissions&value=775&apikey=${key}" >/dev/null || true
   if [[ -n "${SAB_SERVER_HOST:-}" ]]; then
@@ -124,30 +200,14 @@ wire_sabnzbd() {
 
 wire_download_client() {
   local app_base="$1" app_key="$2" sab_key="$3"
-  local existing body
+  local existing schema body
   existing="$(arr_get "${app_base}" "${app_key}" "/api/v3/downloadclient" || echo '[]')"
   if json_has_name "${existing}" "SABnzbd"; then
     ok "SABnzbd already a download client on ${app_base}"
     return 0
   fi
-  body="$(python3 -c 'import json,sys
-key=sys.argv[1]
-print(json.dumps({
-  "enable": True,
-  "protocol": "usenet",
-  "priority": 1,
-  "name": "SABnzbd",
-  "implementation": "Sabnzbd",
-  "configContract": "SabnzbdSettings",
-  "fields": [
-    {"name":"host","value":"sabnzbd"},
-    {"name":"port","value":8080},
-    {"name":"useSsl","value":False},
-    {"name":"apiKey","value":key},
-    {"name":"category","value":""},
-  ]
-}))
-' "${sab_key}")"
+  schema="$(arr_get "${app_base}" "${app_key}" "/api/v3/downloadclient/schema")" || return 1
+  body="$(printf '%s' "${schema}" | python3 "${WIRE_PAYLOADS}" download-client --api-key "${sab_key}")" || return 1
   arr_post "${app_base}" "${app_key}" "/api/v3/downloadclient?forceSave=true" "${body}" >/dev/null
 }
 
@@ -169,28 +229,18 @@ raise SystemExit(0 if any(i.get("path","").rstrip("/")==path.rstrip("/") for i i
 
 wire_prowlarr_app() {
   local prow_key="$1" name="$2" impl="$3" contract="$4" base_url="$5" api_key="$6" cats="$7"
-  local existing body
+  local existing schema body
   existing="$(arr_get "http://127.0.0.1:9696" "${prow_key}" "/api/v1/applications" || echo '[]')"
   if json_has_name "${existing}" "${name}"; then
     ok "Prowlarr already has application ${name}"
     return 0
   fi
-  body="$(python3 -c 'import json,sys
-name,impl,contract,base,key,cats=sys.argv[1:7]
-cats_list=[int(x) for x in cats.split(",") if x]
-print(json.dumps({
-  "syncLevel": "fullSync",
-  "name": name,
-  "implementation": impl,
-  "configContract": contract,
-  "fields": [
-    {"name":"prowlarrUrl","value":"http://prowlarr:9696"},
-    {"name":"baseUrl","value":base},
-    {"name":"apiKey","value":key},
-    {"name":"syncCategories","value":cats_list},
-  ]
-}))
-' "${name}" "${impl}" "${contract}" "${base_url}" "${api_key}" "${cats}")"
+  schema="$(arr_get "http://127.0.0.1:9696" "${prow_key}" "/api/v1/applications/schema")" || return 1
+  body="$(printf '%s' "${schema}" | python3 "${WIRE_PAYLOADS}" prowlarr-app \
+    --api-key "${api_key}" --name "${name}" --implementation "${impl}" \
+    --base-url "${base_url}" --sync-categories "${cats}")" || return 1
+  # configContract comes from the schema template; ${contract} is kept for callers.
+  : "${contract}"
   arr_post "http://127.0.0.1:9696" "${prow_key}" "/api/v1/applications?forceSave=true" "${body}" >/dev/null
 }
 
@@ -228,13 +278,14 @@ write_recyclarr_secrets() {
     info "[dry-run] write recyclarr secrets.yml"
     return 0
   fi
+  mkdir -p "${CONFIG_ROOT}/recyclarr"
   umask 077
   cat >"${dest}" <<EOF
 sonarr_api_key: ${sonarr_key}
 radarr_api_key: ${radarr_key}
 EOF
   chmod 600 "${dest}"
-  chown "${PUID}:${PGID}" "${dest}"
+  chown "${PUID}:${PGID}" "${dest}" 2>/dev/null || true
 }
 
 wire_seerr_arrs() {
@@ -273,9 +324,8 @@ print(json.dumps({
   "preventSearch": False
 }))
 ' "${sonarr_key}" "${profiles}" "${folders}")" || { warn "Could not build Seerr Sonarr payload"; return 1; }
-  curl -fsS -X POST "http://127.0.0.1:5055/api/v1/settings/sonarr" \
-    -H "X-Api-Key: ${seerr_key}" -H "Content-Type: application/json" \
-    -d "${body}" >/dev/null || warn "Seerr Sonarr POST failed (wizard may still be required)"
+  arr_post "http://127.0.0.1:5055" "${seerr_key}" "/api/v1/settings/sonarr" "${body}" >/dev/null || \
+    warn "Seerr Sonarr POST failed (wizard may still be required)"
 
   profiles="$(arr_get "http://127.0.0.1:7878" "${radarr_key}" "/api/v3/qualityprofile")"
   folders="$(arr_get "http://127.0.0.1:7878" "${radarr_key}" "/api/v3/rootfolder")"
@@ -303,9 +353,8 @@ print(json.dumps({
   "preventSearch": False
 }))
 ' "${radarr_key}" "${profiles}" "${folders}")" || { warn "Could not build Seerr Radarr payload"; return 1; }
-  curl -fsS -X POST "http://127.0.0.1:5055/api/v1/settings/radarr" \
-    -H "X-Api-Key: ${seerr_key}" -H "Content-Type: application/json" \
-    -d "${body}" >/dev/null || warn "Seerr Radarr POST failed (wizard may still be required)"
+  arr_post "http://127.0.0.1:5055" "${seerr_key}" "/api/v1/settings/radarr" "${body}" >/dev/null || \
+    warn "Seerr Radarr POST failed (wizard may still be required)"
 }
 
 print_manual_steps() {
@@ -326,6 +375,9 @@ ${C_BOLD}Manual steps remaining${C_RESET}
   Prowlarr
     - Add Usenet indexers (API keys are yours; not stored in this repo).
     - Sync Apps after adding indexers.
+
+  SABnzbd
+    - Open http://${ip}:${SAB_PORT:-8085}
 
   Seerr
     - Open http://${ip}:5055 and complete the wizard (admin user + Plex sign-in).

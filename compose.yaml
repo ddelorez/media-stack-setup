@@ -82,7 +82,7 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "${LAN_BIND:-0.0.0.0}:8080:8080"
+      - "${LAN_BIND:-0.0.0.0}:${SAB_PORT:-8085}:8080"
     volumes:
       - ${CONFIG_ROOT:-./config}/sabnzbd:/config
       - *media-bind
