@@ -344,22 +344,45 @@ wait_http() {
 wait_healthy() {
   local service="$1"
   local timeout="${2:-300}"
-  local i status="" last=""
+  local i inspect_out status="" restarting="" restart_count="" health="" last=""
   if ((DRY_RUN)); then
     info "[dry-run] wait healthy ${service}"
     return 0
   fi
   for ((i = 0; i < timeout; i += 3)); do
-    status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${service}" 2>/dev/null || true)"
-    last="${status}"
-    case "${status}" in
+    inspect_out="$(docker inspect -f '{{.State.Status}} {{.State.Restarting}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}' "${service}" 2>/dev/null || true)"
+    read -r status restarting restart_count health _ <<<"${inspect_out}"
+    last="${health:-${status}}"
+    if [[ "${status}" == "restarting" || "${restarting}" == "true" ]]; then
+      warn "${service} is restarting (crash-loop); last logs:"
+      docker logs --tail 15 "${service}" 2>&1 || true
+      return 1
+    fi
+    if [[ "${restart_count}" =~ ^[1-9][0-9]*$ ]] && [[ "${health}" == "unhealthy" || "${status}" == "restarting" ]]; then
+      warn "${service} is unhealthy after ${restart_count} restart(s); last logs:"
+      docker logs --tail 15 "${service}" 2>&1 || true
+      return 1
+    fi
+    case "${health}" in
       healthy)
         return 0
         ;;
-      running)
-        # No Health object (or healthcheck not registered): container is up.
-        return 0
+      -)
+        case "${status}" in
+          running)
+            # No Health object (or healthcheck not registered): container is up.
+            return 0
+            ;;
+          exited|dead)
+            warn "${service} container is ${status}"
+            return 1
+            ;;
+        esac
         ;;
+      starting|unhealthy)
+        ;;
+    esac
+    case "${status}" in
       exited|dead)
         warn "${service} container is ${status}"
         return 1
@@ -368,8 +391,47 @@ wait_healthy() {
     sleep 3
   done
   warn "${service} not healthy after ${timeout}s (status=${last:-unknown})"
-  docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${service}" 2>/dev/null || true
+  docker inspect -f '{{.State.Status}} {{.State.Restarting}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}' "${service}" 2>/dev/null || true
   return 1
+}
+
+# True when settings.yml has Recyclarr v8-style top-level schedule:/logging:
+# (v9 requires those keys under server: or omits them).
+recyclarr_settings_is_legacy() {
+  local file="$1"
+  [[ -f "${file}" ]] || return 1
+  python3 - "${file}" <<'PY'
+import sys
+path = sys.argv[1]
+legacy = False
+with open(path, encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        line = raw.split("#", 1)[0].rstrip("\n")
+        if not line.strip() or line[:1] in " \t":
+            continue
+        key = line.split(":", 1)[0].strip()
+        if key in ("schedule", "logging"):
+            legacy = True
+            break
+raise SystemExit(0 if legacy else 1)
+PY
+}
+
+heal_recyclarr_settings() {
+  local dest="${CONFIG_ROOT}/recyclarr/settings.yml"
+  local template="${ROOT}/templates/recyclarr/settings.yml"
+  if [[ ! -f "${dest}" ]]; then
+    return 0
+  fi
+  if ! recyclarr_settings_is_legacy "${dest}"; then
+    return 0
+  fi
+  warn "Recyclarr settings.yml has top-level schedule/logging (invalid on 9.0.0); backing up to settings.yml.bak and rewriting"
+  cp -f "${dest}" "${dest}.bak"
+  cp -f "${template}" "${dest}"
+  if [[ -n "${PUID:-}" && -n "${PGID:-}" ]]; then
+    chown "${PUID}:${PGID}" "${dest}" 2>/dev/null || true
+  fi
 }
 
 xml_api_key() {
