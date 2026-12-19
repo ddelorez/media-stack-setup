@@ -1754,11 +1754,23 @@ phase_containers() {
   if ! check_sentinel "${SCRATCH_INCOMPLETE}" "scratch-incomplete"; then
     die "Missing scratch-incomplete sentinel"
   fi
+  # Re-install the docker.service drop-in so a git pull + --phase containers
+  # replaces a broken media-stack-mounts.conf (unescaped .mount unit names).
+  write_scratch_dropin
+  if ! systemctl is-active --quiet docker.service; then
+    info "docker.service is not running; starting it"
+    if ! systemctl start docker.service; then
+      die "Could not start docker.service (often a bad drop-in or missing scratch/NFS mounts). See: sudo systemctl status docker.service"
+    fi
+  fi
   cd "${ROOT}"
   if ((DRY_RUN)); then
     info "[dry-run] docker compose config"
   else
-    compose config >/dev/null
+    # Hide the rendered YAML on stdout; die()/compose errors go to stderr.
+    if ! compose config >/dev/null; then
+      die "docker compose config failed. Check compose.yaml and .env, then: sudo systemctl status docker.service"
+    fi
     ok "docker compose config"
   fi
 

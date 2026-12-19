@@ -77,12 +77,12 @@ ok() {
 }
 
 warn() {
-  printf '%b%s%b\n' "${C_YELLOW}" "  [warn] $*" "${C_RESET}"
+  printf '%b%s%b\n' "${C_YELLOW}" "  [warn] $*" "${C_RESET}" >&2
   log "WARN $*"
 }
 
 fail() {
-  printf '%b%s%b\n' "${C_RED}" "  [fail] $*" "${C_RESET}"
+  printf '%b%s%b\n' "${C_RED}" "  [fail] $*" "${C_RESET}" >&2
   log "FAIL $*"
 }
 
@@ -116,7 +116,7 @@ die() {
   stop_summary \
     "$*" \
     "Yes — this step did not finish. Earlier steps were not undone." \
-    "$(resume_command)"
+    "$(resume_command)" >&2
   exit 1
 }
 
@@ -157,12 +157,14 @@ on_unexpected_err() {
   fi
   SETUP_HANDLED_EXIT=1
   fail "The script stopped unexpectedly. This is a real error, not a planned pause."
-  info "The command that failed: ${cmd}"
-  info "Rough location: line ${line} (see ${LOG_FILE} for the full trace)"
-  stop_summary \
-    "A Linux command failed and the script halted so it would not continue in a half-finished state." \
-    "Something in this step failed. The machine is usually still OK; re-run the same phase after fixing the message above." \
-    "$(resume_command)"
+  {
+    info "The command that failed: ${cmd}"
+    info "Rough location: line ${line} (see ${LOG_FILE} for the full trace)"
+    stop_summary \
+      "A Linux command failed and the script halted so it would not continue in a half-finished state." \
+      "Something in this step failed. The machine is usually still OK; re-run the same phase after fixing the message above." \
+      "$(resume_command)"
+  } >&2
   exit 1
 }
 
@@ -288,7 +290,7 @@ compose() {
   if ! command -v docker >/dev/null 2>&1; then
     die "Docker is not installed. Run: sudo ${SETUP_SCRIPT} --phase docker"
   fi
-  if ! docker info >/dev/null 2>&1; then
+  if ! docker info >/dev/null; then
     die "Docker is installed but this user cannot talk to it. Re-run with sudo, or log out/in after being added to the docker group (or run: newgrp docker — that starts a new shell with Docker permission)."
   fi
   docker compose --project-directory "${ROOT}" -f "${ROOT}/compose.yaml" "$@"
@@ -492,7 +494,7 @@ phase_fail() {
   stop_summary \
     "$*" \
     "Yes — this phase did not pass. Earlier phases were not undone." \
-    "$(resume_command)"
+    "$(resume_command)" >&2
   exit 1
 }
 

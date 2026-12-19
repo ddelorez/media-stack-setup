@@ -15,7 +15,7 @@ Seerr is the current merged successor to Jellyseerr/Overseerr (official image `g
 | Scratch 2 | 500 GB SATA SSD | `/mnt/scratch-temp` | FileFlows `/temp`, Plex `/transcode` |
 | Library | Synology NFS (`vers=4.0`) | `/mnt/media` | movies, tv, usenet/complete |
 
-Scratch mounts are **not** `nofail`. Docker is given a systemd drop-in so it does not start if those mounts are missing. Compose uses `bind.create_host_path: false` so an unmounted path cannot silently become a directory on the NVMe. Healthchecks also look for a sentinel file written only after a real mount.
+Scratch mounts are **not** `nofail`. Docker is given a systemd drop-in (`RequiresMountsFor=` on `/mnt/scratch-incomplete`, `/mnt/scratch-temp`, and `/mnt/media`) so it does not start if those mounts are missing. Do not list hand-written `.mount` unit names: systemd encodes `/` as `-`, so `mnt-scratch-incomplete.mount` would mean `/mnt/scratch/incomplete` and `docker.service` would fail to start. Compose uses `bind.create_host_path: false` so an unmounted path cannot silently become a directory on the NVMe. Healthchecks also look for a sentinel file written only after a real mount. `sudo ./setup.sh --phase containers` re-installs that drop-in and starts Docker if it is down.
 
 ## Folder tree (lowercase, one library root)
 
