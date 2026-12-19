@@ -281,6 +281,7 @@ load_env() {
   SCRATCH_INCOMPLETE="${SCRATCH_INCOMPLETE:-/mnt/scratch-incomplete}"
   SCRATCH_TEMP="${SCRATCH_TEMP:-/mnt/scratch-temp}"
   LAN_BIND="${LAN_BIND:-0.0.0.0}"
+  SAB_PORT="${SAB_PORT:-8085}"
   if [[ "${CONFIG_ROOT}" != /* ]]; then
     CONFIG_ROOT="${ROOT}/${CONFIG_ROOT#./}"
   fi
@@ -305,43 +306,68 @@ host_ip() {
   printf '%s' "${ip:-127.0.0.1}"
 }
 
+# HTTP code as three digits, or 000 if curl failed (connection refused, etc.).
+http_status() {
+  local url="$1"
+  local timeout="${2:-5}"
+  local code
+  code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time "${timeout}" -L "${url}" 2>/dev/null || true)"
+  printf '%s' "${code:-000}"
+}
+
+# 2xx/3xx = up. 401 = process is up but the path needs a key (Bazarr /api/system/health).
+http_is_up() {
+  local code="$1"
+  [[ "${code}" =~ ^[23][0-9][0-9]$ || "${code}" == "401" ]]
+}
+
 wait_http() {
   local url="$1"
   local timeout="${2:-120}"
-  local i
+  local i code="" last="000"
   if ((DRY_RUN)); then
     info "[dry-run] wait for ${url}"
     return 0
   fi
   for ((i = 0; i < timeout; i += 2)); do
-    if curl -fsS -o /dev/null --max-time 3 "${url}"; then
+    code="$(http_status "${url}" 3)"
+    last="${code}"
+    if http_is_up "${code}"; then
       return 0
     fi
     sleep 2
   done
+  warn "HTTP wait timed out for ${url} (last status ${last})"
   return 1
 }
 
 wait_healthy() {
   local service="$1"
-  local timeout="${2:-180}"
-  local i status
+  local timeout="${2:-300}"
+  local i status="" last=""
   if ((DRY_RUN)); then
     info "[dry-run] wait healthy ${service}"
     return 0
   fi
   for ((i = 0; i < timeout; i += 3)); do
     status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${service}" 2>/dev/null || true)"
-    if [[ "${status}" == "healthy" || "${status}" == "running" ]]; then
-      if [[ "${status}" == "healthy" ]]; then
+    last="${status}"
+    case "${status}" in
+      healthy)
         return 0
-      fi
-    fi
-    if [[ "${status}" == "exited" || "${status}" == "dead" ]]; then
-      return 1
-    fi
+        ;;
+      running)
+        # No Health object (or healthcheck not registered): container is up.
+        return 0
+        ;;
+      exited|dead)
+        warn "${service} container is ${status}"
+        return 1
+        ;;
+    esac
     sleep 3
   done
+  warn "${service} not healthy after ${timeout}s (status=${last:-unknown})"
   docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${service}" 2>/dev/null || true
   return 1
 }

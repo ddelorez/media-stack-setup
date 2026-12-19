@@ -96,7 +96,7 @@ Plex claim tokens expire in about four minutes. Either paste one in the secrets 
 | App | URL |
 |---|---|
 | Plex | `http://<host>:32400/web` (host network) |
-| SABnzbd | `http://<host>:8080` |
+| SABnzbd | `http://<host>:8085` (override with `SAB_PORT`; container-internal remains `8080`) |
 | Prowlarr | `http://<host>:9696` |
 | Sonarr | `http://<host>:8989` |
 | Radarr | `http://<host>:7878` |
