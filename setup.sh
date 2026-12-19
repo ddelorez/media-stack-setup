@@ -1767,6 +1767,7 @@ ensure_recyclarr_config() {
   if [[ ! -f "${CONFIG_ROOT}/recyclarr/recyclarr.yml" ]]; then
     cp "${ROOT}/templates/recyclarr/recyclarr.yml" "${CONFIG_ROOT}/recyclarr/recyclarr.yml" || true
   fi
+  heal_recyclarr_settings
   if [[ ! -f "${CONFIG_ROOT}/recyclarr/settings.yml" ]]; then
     cp "${ROOT}/templates/recyclarr/settings.yml" "${CONFIG_ROOT}/recyclarr/settings.yml" || true
   fi
@@ -1895,7 +1896,7 @@ phase_containers() {
       warn "Could not write ${CONFIG_ROOT}/recyclarr/secrets.yml"
   fi
   ensure_recyclarr_config
-  # Recyclarr v9 is a long-running server (cron in settings.yml), not a one-shot.
+  # Recyclarr v9 is a long-running server (optional cron under server.schedule in settings.yml).
   start_one recyclarr ""
   start_one fileflows "http://127.0.0.1:19200/"
   start_one plex "http://127.0.0.1:32400/identity"

@@ -1,6 +1,8 @@
-# Recyclarr v9 server settings. Schedule moved here from CRON_SCHEDULE.
+# Recyclarr v9 server settings.
+# Top-level schedule:/logging: crash 9.0.0 (unknown setting). Nest under server.
 # https://recyclarr.dev/guide/upgrade-guide/v9.0/
-schedule:
-  cron: "30 4 * * *"
-logging:
-  format: text
+server:
+  schedule:
+    cron: "30 4 * * *"
+  logging:
+    format: text

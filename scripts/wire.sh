@@ -97,6 +97,56 @@ read_sab_key() {
   awk -F' = ' '/^api_key = /{print $2; exit}' "${ini}"
 }
 
+read_sab_host_whitelist() {
+  local ini="${CONFIG_ROOT}/sabnzbd/sabnzbd.ini"
+  if [[ ! -f "${ini}" ]]; then
+    return 0
+  fi
+  awk -F' = ' '/^host_whitelist = /{print $2; exit}' "${ini}"
+}
+
+# Merge comma/space-separated host lists; skip empties; first occurrence wins (case-insensitive).
+merge_host_whitelist() {
+  python3 -c '
+import sys
+seen = set()
+out = []
+for raw in sys.argv[1:]:
+    for part in raw.replace(";", ",").replace(" ", ",").split(","):
+        host = part.strip()
+        if not host:
+            continue
+        key = host.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(host)
+print(",".join(out))
+' "$@"
+}
+
+seerr_servers_configured() {
+  local json="$1"
+  python3 -c 'import json,sys
+raw=sys.argv[1].strip()
+if not raw:
+    raise SystemExit(1)
+try:
+    data=json.loads(raw)
+except json.JSONDecodeError:
+    raise SystemExit(1)
+if isinstance(data, list):
+    raise SystemExit(0 if data else 1)
+if isinstance(data, dict):
+    for key in ("sonarr", "radarr", "servers"):
+        val=data.get(key)
+        if isinstance(val, list) and val:
+            raise SystemExit(0)
+    raise SystemExit(1)
+raise SystemExit(1)
+' "${json}"
+}
+
 read_bazarr_key() {
   # linuxserver bind: ./config/bazarr -> /config; Bazarr writes /config/config/config.yaml
   local cfg="${CONFIG_ROOT}/bazarr/config/config.yaml"
@@ -127,7 +177,7 @@ read_seerr_key() {
 }
 
 wire_sabnzbd() {
-  local key host
+  local key host existing lan short fqdn whitelist
   key="$(read_sab_key || true)"
   if [[ -z "${key}" ]]; then
     warn "SABnzbd API key not in config yet"
@@ -138,6 +188,45 @@ wire_sabnzbd() {
   if ((DRY_RUN)); then
     return 0
   fi
+  existing="$(read_sab_host_whitelist || true)"
+  lan="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  short="$(hostname -s 2>/dev/null || true)"
+  fqdn="$(hostname -f 2>/dev/null || true)"
+  whitelist="$(merge_host_whitelist "${existing}" "sabnzbd" "localhost" "127.0.0.1" "${lan:-}" "${short:-}" "${fqdn:-}")"
+  curl -fsS -G "${host}/api" \
+    --data-urlencode "mode=set_config" \
+    --data-urlencode "section=misc" \
+    --data-urlencode "keyword=host_whitelist" \
+    --data-urlencode "value=${whitelist}" \
+    --data-urlencode "apikey=${key}" >/dev/null || return 1
+  if ! curl -fsS -o /dev/null -H "Host: sabnzbd" \
+    "${host}/api?mode=version&apikey=${key}"; then
+    warn "SABnzbd still rejects Host: sabnzbd; writing host_whitelist to sabnzbd.ini and restarting"
+    local ini="${CONFIG_ROOT}/sabnzbd/sabnzbd.ini"
+    if [[ -f "${ini}" ]]; then
+      python3 - "${ini}" "${whitelist}" <<'PY'
+import sys
+path, value = sys.argv[1], sys.argv[2]
+lines = open(path, encoding="utf-8", errors="replace").read().splitlines(keepends=True)
+out = []
+found = False
+for line in lines:
+    if line.startswith("host_whitelist = "):
+        out.append(f"host_whitelist = {value}\n")
+        found = True
+    else:
+        out.append(line)
+if not found:
+    out.append(f"host_whitelist = {value}\n")
+open(path, "w", encoding="utf-8").writelines(out)
+PY
+    fi
+    docker restart sabnzbd >/dev/null || return 1
+    wait_healthy sabnzbd 120 || return 1
+    curl -fsS -o /dev/null -H "Host: sabnzbd" \
+      "${host}/api?mode=version&apikey=${key}" || return 1
+  fi
+  ok "SABnzbd host_whitelist includes sabnzbd and LAN hostnames"
   curl -fsS "${host}/api?mode=set_config&section=misc&keyword=complete_dir&value=/data/usenet/complete&apikey=${key}" >/dev/null || return 1
   curl -fsS "${host}/api?mode=set_config&section=misc&keyword=download_dir&value=/incomplete&apikey=${key}" >/dev/null || return 1
   curl -fsS "${host}/api?mode=set_config&section=misc&keyword=nzb_backup_dir&value=/data/usenet/watch&apikey=${key}" >/dev/null || true
@@ -290,7 +379,7 @@ EOF
 
 wire_seerr_arrs() {
   local seerr_key="$1" sonarr_key="$2" radarr_key="$3"
-  local profiles folders body
+  local profiles folders body existing
   if [[ -z "${seerr_key}" ]]; then
     warn "Seerr API key not ready (finish the setup wizard, then re-run --phase containers)"
     return 1
@@ -298,6 +387,10 @@ wire_seerr_arrs() {
   if ((DRY_RUN)); then
     return 0
   fi
+  existing="$(arr_get "http://127.0.0.1:5055" "${seerr_key}" "/api/v1/settings/sonarr" || echo '[]')"
+  if seerr_servers_configured "${existing}"; then
+    ok "Seerr already has Sonarr"
+  else
   profiles="$(arr_get "http://127.0.0.1:8989" "${sonarr_key}" "/api/v3/qualityprofile")"
   folders="$(arr_get "http://127.0.0.1:8989" "${sonarr_key}" "/api/v3/rootfolder")"
   body="$(python3 -c 'import json,sys
@@ -326,7 +419,12 @@ print(json.dumps({
 ' "${sonarr_key}" "${profiles}" "${folders}")" || { warn "Could not build Seerr Sonarr payload"; return 1; }
   arr_post "http://127.0.0.1:5055" "${seerr_key}" "/api/v1/settings/sonarr" "${body}" >/dev/null || \
     warn "Seerr Sonarr POST failed (wizard may still be required)"
+  fi
 
+  existing="$(arr_get "http://127.0.0.1:5055" "${seerr_key}" "/api/v1/settings/radarr" || echo '[]')"
+  if seerr_servers_configured "${existing}"; then
+    ok "Seerr already has Radarr"
+  else
   profiles="$(arr_get "http://127.0.0.1:7878" "${radarr_key}" "/api/v3/qualityprofile")"
   folders="$(arr_get "http://127.0.0.1:7878" "${radarr_key}" "/api/v3/rootfolder")"
   body="$(python3 -c 'import json,sys
@@ -355,6 +453,7 @@ print(json.dumps({
 ' "${radarr_key}" "${profiles}" "${folders}")" || { warn "Could not build Seerr Radarr payload"; return 1; }
   arr_post "http://127.0.0.1:5055" "${seerr_key}" "/api/v1/settings/radarr" "${body}" >/dev/null || \
     warn "Seerr Radarr POST failed (wizard may still be required)"
+  fi
 }
 
 print_manual_steps() {
