@@ -1,4 +1,6 @@
-# Usenet media stack. Image tags are pinned; provenance is in docs/images.md.
+# Usenet media stack. Media services use :latest so sudo ./update.sh can pull
+# new releases by registry digest. Recyclarr stays on major tag :9 (v9 bugfixes
+# without a surprise v10 config-schema break). Provenance: docs/images.md.
 # Single /data bind for SABnzbd + Sonarr + Radarr so complete downloads and
 # libraries share one mount and imports can hardlink.
 name: media-stack
@@ -33,7 +35,7 @@ x-media-bind: &media-bind
 
 services:
   plex:
-    image: lscr.io/linuxserver/plex:1.43.6
+    image: lscr.io/linuxserver/plex:latest
     container_name: plex
     network_mode: host
     restart: *default-restart
@@ -73,7 +75,7 @@ services:
       start_period: 120s
 
   sabnzbd:
-    image: lscr.io/linuxserver/sabnzbd:5.1.3
+    image: lscr.io/linuxserver/sabnzbd:latest
     container_name: sabnzbd
     restart: *default-restart
     logging: *default-logging
@@ -104,7 +106,7 @@ services:
       start_period: 60s
 
   prowlarr:
-    image: lscr.io/linuxserver/prowlarr:3.1.0
+    image: lscr.io/linuxserver/prowlarr:latest
     container_name: prowlarr
     restart: *default-restart
     logging: *default-logging
@@ -124,7 +126,7 @@ services:
       start_period: 60s
 
   sonarr:
-    image: lscr.io/linuxserver/sonarr:4.0.20
+    image: lscr.io/linuxserver/sonarr:latest
     container_name: sonarr
     restart: *default-restart
     logging: *default-logging
@@ -145,7 +147,7 @@ services:
       start_period: 90s
 
   radarr:
-    image: lscr.io/linuxserver/radarr:7.0.3
+    image: lscr.io/linuxserver/radarr:latest
     container_name: radarr
     restart: *default-restart
     logging: *default-logging
@@ -166,7 +168,7 @@ services:
       start_period: 90s
 
   bazarr:
-    image: lscr.io/linuxserver/bazarr:1.6.2
+    image: lscr.io/linuxserver/bazarr:latest
     container_name: bazarr
     restart: *default-restart
     logging: *default-logging
@@ -187,7 +189,7 @@ services:
       start_period: 90s
 
   fileflows:
-    image: revenz/fileflows:26.10
+    image: revenz/fileflows:latest
     container_name: fileflows
     restart: *default-restart
     logging: *default-logging
@@ -229,7 +231,7 @@ services:
       start_period: 90s
 
   recyclarr:
-    image: ghcr.io/recyclarr/recyclarr:9.0.0
+    image: ghcr.io/recyclarr/recyclarr:9
     container_name: recyclarr
     restart: *default-restart
     logging: *default-logging
@@ -251,7 +253,7 @@ services:
       start_period: 10s
 
   seerr:
-    image: ghcr.io/seerr-team/seerr:v3.5.2
+    image: ghcr.io/seerr-team/seerr:latest
     container_name: seerr
     init: true
     restart: *default-restart
@@ -289,7 +291,7 @@ services:
   # Opt-in only: docker compose --profile tunnel up -d cloudflared
   # (plain `docker compose up -d` and setup.sh --phase containers skip this).
   cloudflared:
-    image: cloudflare/cloudflared:2026.12.2
+    image: cloudflare/cloudflared:latest
     container_name: cloudflared
     profiles: ["tunnel"]
     restart: *default-restart
